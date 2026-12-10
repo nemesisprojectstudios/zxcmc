@@ -13,7 +13,7 @@ The project ships two source files:
 
 Compiled `.cks` assemblies are **not committed** to the repository; they are built by [GitHub Actions](.github/workflows/build.yml) (one runner per target OS, since Keysharp cannot cross-compile) and attached to Releases on tagged commits.
 
-Keysharp is a .NET-based reimplementation of AutoHotkey v2 (currently targeting v2.1-alpha.37 as of Keysharp 0.0.0.18) and requires the **.NET 10 runtime**. Per its own README it is under active development and **not yet recommended for production**; Windows has the broadest compatibility.
+Keysharp is a .NET-based reimplementation of AutoHotkey v2 (currently targeting v2.1-alpha.40 as of Keysharp 0.0.0.19) and requires the **.NET 10 runtime**. Per its own README it is under active development and **not yet recommended for production**; Windows has the broadest compatibility.
 
 Pre-built binaries are attached to GitHub **Releases**, produced for every tagged commit (`v*`) by [GitHub Actions](.github/workflows/build.yml), version-stamped with the tag (e.g. `v0.1.0-beta`):
 
@@ -240,11 +240,10 @@ You can do the same manually on any platform with [Keysharp](https://github.com/
 ```sh
 keysharp --validate zxcmc.ahk                          # parse check (exit 0 = clean)
 keysharp --compile asm     --dest zxcmc.cks   zxcmc.ahk   # .cks assembly
-keysharp --compile exe     --dest out/zxcmc   zxcmc.ahk   # standalone + all DLLs
-keysharp --compile exe-min --dest out/zxcmc   zxcmc.ahk   # minimal standalone + DLLs
+keysharp --compile:exe --dest out/zxcmc   zxcmc.ahk   # single-file standalone executable
 ```
 
-With a file `--dest` the output is named after the target; with a folder `--dest` it is named after the source script. Executable outputs (plain binary on Linux/macOS, `.exe` on Windows) dump their DLLs into the target folder, ready to be bundled as tar.gz/zip.
+With a file `--dest` the output is named after the target; with a folder `--dest` it is named after the source script. `--compile:exe` produces a single-file executable (plain binary on Linux/macOS, `.exe` on Windows); adding `--without-compiler --without-parser` yields a smaller binary without the parser/compiler components.
 
 To validate syntax without launching the GUI: `keysharp --validate <script>`, or (Windows/AutoHotkey) `AutoHotkey.exe /Validate /ErrorStdOut zxcmc.ahk`.
 

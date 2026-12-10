@@ -12,7 +12,7 @@ env:
   # per target platform. Bump this to pick up a newer Keysharp.
   # NOTE: the matrix asset names below must be updated in the same
   # commit (the env context is not available in matrix definitions).
-  KEYSHARP_VERSION: 0.0.0.18
+  KEYSHARP_VERSION: 0.0.0.19
 
 permissions:
   contents: write
@@ -34,7 +34,7 @@ jobs:
 
       - name: Fetch Keysharp
         shell: bash
-        run: gh release download "v${KEYSHARP_VERSION}" --repo keysharp-org/Keysharp --pattern "keysharp-0.0.0.18-win-x64.zip" --dir keysharp
+        run: gh release download "v${KEYSHARP_VERSION}" --repo keysharp-org/Keysharp --pattern "keysharp-0.0.0.19-win-x64.zip" --dir keysharp
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -44,7 +44,7 @@ jobs:
           cd keysharp
           # pwsh Expand-Archive instead of unzip: not every windows
           # runner image ships an unzip binary in the Git Bash PATH
-          pwsh -NoProfile -Command "Expand-Archive -Path 'keysharp-0.0.0.18-win-x64.zip' -DestinationPath ."
+          pwsh -NoProfile -Command "Expand-Archive -Path 'keysharp-0.0.0.19-win-x64.zip' -DestinationPath ."
 
       - name: Validate and compile assemblies
         shell: bash
@@ -109,13 +109,13 @@ jobs:
         include:
           - os: windows-latest
             slug: windows
-            asset: keysharp-0.0.0.18-win-x64.zip
+            asset: keysharp-0.0.0.19-win-x64.zip
             ext: zip
             exeext: .exe
             pkg: zip
           - os: ubuntu-latest
             slug: linux
-            asset: keysharp-0.0.0.18-linux-x64.tar.gz
+            asset: keysharp-0.0.0.19-linux-x64.tar.gz
             ext: tar
             exeext: ''
             pkg: tar.gz
@@ -124,7 +124,7 @@ jobs:
           # job informational until verified manually.
           - os: macos-latest
             slug: macos
-            asset: keysharp-0.0.0.18-osx-arm64.dmg
+            asset: keysharp-0.0.0.19-osx-arm64.dmg
             ext: dmg
             exeext: ''
             pkg: tar.gz
@@ -178,11 +178,14 @@ jobs:
           "$cli" --validate "$GITHUB_WORKSPACE/zxcmc.ahk"
           "$cli" --validate "$GITHUB_WORKSPACE/zxcmc.ks"
           # standalone binaries come from the cross-platform .ks only;
-          # the .ahk ships exclusively as the zxcmc-ahk-<tag>.cks assembly
+          # the .ahk ships exclusively as the zxcmc-ahk-<tag>.cks assembly.
+          # Keysharp >= 0.0.0.19: --compile:exe builds a single-file
+          # executable; the "min" variant omits the parser/compiler
+          # components (equivalent to the old --compile exe-min).
           for src in zxcmc.ks; do
             name="zxcmc-ks"
-            "$cli" --compile exe     --dest "$GITHUB_WORKSPACE/$out/exe/$name/${name}${{ matrix.exeext }}" "$GITHUB_WORKSPACE/$src"
-            "$cli" --compile exe-min --dest "$GITHUB_WORKSPACE/$out/exe-min/$name/${name}${{ matrix.exeext }}" "$GITHUB_WORKSPACE/$src"
+            "$cli" --compile:exe --dest "$GITHUB_WORKSPACE/$out/exe/$name/${name}${{ matrix.exeext }}" "$GITHUB_WORKSPACE/$src"
+            "$cli" --compile:exe --without-compiler --without-parser --dest "$GITHUB_WORKSPACE/$out/exe-min/$name/${name}${{ matrix.exeext }}" "$GITHUB_WORKSPACE/$src"
           done
 
       - name: Package executables
