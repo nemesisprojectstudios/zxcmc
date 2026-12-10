@@ -33,9 +33,11 @@ is still fully usable.
 - **Settings INI encoding differs between runtimes** — the `.ahk`
   (AutoHotkey) targets UTF-16, the `.ks` (Keysharp) BOM-less UTF-8; either
   suite can read the other's output for the ASCII values stored here.
-- **Tooltips, ListView theming and UpDown styling differ off-Windows** —
-  platform limitations of Keysharp, documented in the README's
-  [Status & caveats](../README.md#status--caveats).
+- **Tooltips and ListView theming differ off-Windows** — platform
+  limitations of Keysharp, documented in the README's
+  [Status & caveats](../README.md#status--caveats). (The old UpDown
+  styling caveat is gone: the Settings tab uses plain number Edits now,
+  see #18.)
 
 ## Fixed on `Experimental`
 
@@ -188,3 +190,72 @@ Not a GTK bug in the end: ZxCMC's own `BtnBg()` helper applied a
 class's animated hover gradient with a flat color. The styling is now
 applied on Windows only; Linux/macOS buttons keep the toolkit's native hover
 animation.
+
+## Fixed on `master` (v0.2.1-beta follow-up)
+
+User-reported against the v0.2.1-beta Linux build, fixed directly on
+`master`.
+
+| # | Title (fixed) | Fix, in brief |
+|---|---|---|
+| [17](#17-compiled-linux-executable-still-froze-and-refused-sigterm-fixed) | Compiled Linux executable still froze and refused SIGTERM | Hotkey registration deferred past auto-exec (`RegisterDeferredHotkeys` timer), `#ErrorStdOut` for non-blocking uncaught-error reporting, non-blocking `InitApp` fallback |
+| [18](#18-settings-tab-fell-apart-on-gtk-fixed) | Settings tab fell apart on GTK | Two-column relayout (fits the 600px minimum window), wrapped labels shortened to tooltips, UpDown spinners replaced by clamped number Edits |
+| [19](#19-settings-controls-were-stuck-in-place-on-resize-fixed) | Settings controls were stuck in place on resize | `GuiSize` now delta-anchors the Settings control columns (and the TGM path edit) to the tab's right border |
+
+### 17. Compiled Linux executable still froze and refused SIGTERM (FIXED)
+
+The v0.2.0 fixes addressed init exceptions, but the real killer remained:
+when a hotkey needs the global keyboard/mouse hook and Keysharp cannot
+install it (the separate `keysharp-input` system component missing or
+unreachable), the runtime surfaces a **modal warning dialog during
+auto-exec** — before the Eto/GTK loop runs. The compiled exe drew the
+window, then blocked forever inside the modal; because Keysharp installs a
+SIGTERM handler that queues a graceful exit on the (blocked) main scheduler,
+`pkill` was swallowed too — only `kill -9` worked.
+
+Three-part fix:
+
+- **Deferred registration** — all `Hotkey()` calls now run from a one-shot
+  `SetTimer(RegisterDeferredHotkeys, -1)` after the main loop is live. The
+  window is interactive first; if the hook warning appears it is a
+  dismissible dialog, never a frozen pre-loop block. Start-as-suspended
+  semantics are preserved (profile binds are skipped, app binds register).
+- **`#ErrorStdOut`** — uncaught errors go to stderr instead of a modal
+  dialog (critical for GUI-launched executables with no terminal).
+- **Non-blocking `InitApp` fallback** — the last-resort startup-error MsgBox
+  (same pre-loop blocking failure mode) was replaced with LogError + tray
+  tip + status line.
+
+Note: on a machine without `keysharp-input`, global hotkeys genuinely cannot
+fire; the warning dialog is Keysharp's by-design notice, and it is
+dismissible. Install `keysharp-input` (Keysharp's Linux setup script does)
+for working global hotkeys.
+
+### 18. Settings tab fell apart on GTK (FIXED)
+
+Three symptoms, one root cause class (fixed-geometry single column):
+
+- **Rows below "advanced mode" missing** — the single-column stack needed
+  750px+ inside the 820px tab, but `InitialWinSize` clamps the window to
+  `A_ScreenHeight - 120`; on shorter screens everything after row 9 was
+  clipped into nothing. The tab is now **two-column** (general settings on
+  the left, UI-function keybinds on the right), capping the stack at 474px
+  so the full page fits even the 600px minimum window.
+- **Wrapped, cut-off labels** — "Start as suspended (unsuspend manually to
+  arm triggers)" and "Advanced mode (Send modes and advanced output
+  options)" exceeded the 330px label width at GTK font metrics; the second
+  line was clipped by the fixed 24px height. Labels were shortened; the
+  removed context moved into tooltips (Windows) and the usage guide.
+- **"Just two numbers and up/down arrows"** — Keysharp UpDowns are
+  standalone NumericUpDown controls that render minimally on GTK. Replaced
+  with plain number Edits (identical look on both runtimes); the change
+  handlers clamp out-of-range/garbage input exactly like the old UpDown
+  ranges did.
+
+### 19. Settings controls were stuck in place on resize (FIXED)
+
+`GuiSize` already followed the lists, tab control and status strip, but the
+Settings-tab buttons/edits/dropdowns kept their design x forever. They are
+now delta-anchored (`GetPos` + shift) to the tab's right border on every
+resize, in both runtimes; the TGM-import path edit follows too. Labels stay
+left-anchored by design.

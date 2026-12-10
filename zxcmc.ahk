@@ -42,6 +42,12 @@
 #Requires AutoHotkey v2.0
 #SingleInstance Force
 #UseHook
+; * #ErrorStdOut: report uncaught errors on stderr instead of modal
+;   dialogs (mirror parity with zxcmc.ks). Plain AHK v2 never raises
+;   the pre-loop hook warning that froze the compiled Keysharp exe,
+;   but keeping the directive identical keeps the startup-failure
+;   story uniform across both runtimes.
+#ErrorStdOut
 
 ; // ProcessSetPriority removed (round 125): on some devices the
 ; // underlying .NET priority call raises a NATIVE CLR exception that
@@ -164,12 +170,10 @@ class Consts {
 
 ; * Startup failure guard. Everything init does runs inside this
 ;   guard: failures are logged, the window is force-shown so the user
-;   can see the client and save their config, and if even that fails
-;   a MsgBox reports the error - a visible failure beats an invisible
-;   one. (The Keysharp mirror needs this most: the .ks startup path is
-;   dispatched through the GUI event loop, where an exception used to
-;   be swallowed and left a hidden "frozen" process. Kept here for
-;   mechanical-mirror parity.)
+;   can see the client and save their config. The last-resort MsgBox
+;   was removed for mirror parity with the .ks fix: a modal dialog
+;   raised during auto-exec can block before the message loop runs,
+;   so the non-blocking fallback is LogError + TrayTip + SetStatus.
 InitApp() {
     try {
         InitAppInner()
@@ -187,8 +191,12 @@ InitApp() {
         } catch as Err2 {
             try LogError("startup recovery Show failed: " Err2.Message)
         }
-        if !shown
-            try MsgBox(emsg "`n`nDetails were written to the error log.", App.Name, "Icon!")
+        if !shown {
+            ; ! non-blocking fallback (mirror parity; a MsgBox here can
+            ;   hang a pre-loop auto-exec failure path)
+            try TrayTip(emsg, App.Name, "Icon!")
+            try SetStatus("Startup failed - see error.log")
+        }
     }
 }
 
@@ -241,7 +249,10 @@ InitAppInner() {
 
     ; --- config, GUI, theme, icons, tooltips ---
     report := []
-    LoadConfig(App.ConfigFile, &report)
+    ; * register := false (mirror parity): hotkey registration is
+    ;   deferred to RegisterDeferredHotkeys so no Hotkey() call runs
+    ;   during auto-exec (the .ks compiled-exe freeze fix).
+    LoadConfig(App.ConfigFile, &report, false)
     ; ! hand-edited cfg damage is reported at launch too - but never
     ;   as a modal dialog when the window is hidden (it would block
     ;   invisibly): unseen loads get a tray notification instead
@@ -279,8 +290,20 @@ InitAppInner() {
         App.Settings["GuiVisible"] := 1
         try App.MainGui.Show(InitialWinSize())
     }
-    RegisterAppHotkeys()
+    ; * deferred hotkey registration (mirror parity): a -1 timer
+    ;   fires once, after the main loop is live.
+    SetTimer(RegisterDeferredHotkeys, -1)
     OnExit(ExitFunc, 1)
+}
+
+; * one-shot post-loop registration: profile binds first (mirrors the
+;   old LoadConfig(register) placement), app binds last; start-as-
+;   suspended skips the profile binds exactly like the old
+;   UnregisterAllHotkeys() sweep did.
+RegisterDeferredHotkeys() {
+    if (!App.Suspended)
+        RegisterAllHotkeys()
+    RegisterAppHotkeys()
 }
 
 ; =============================================================
@@ -2056,13 +2079,24 @@ RegisterAppHotkeys() {
 ; The five bindable UI functions: [settingsKey, caption]. Single
 ; source for the Settings rows, the dispatcher and the docs.
 UiKeyFuncs() {
+    ; per entry: setting name, long caption (status messages), short
+    ; caption (Settings-tab label - must fit the 155px right column)
     return [
-        ["UiKeySuspend", "Suspend / unsuspend triggers"],
-        ["UiKeyHideShow", "Hide / show the main window"],
-        ["UiKeyRecord", "Start / stop macro recording"],
-        ["UiKeyProfiles", "Open the profile switcher"],
-        ["UiKeyExit", "Exit ZxCMC"]
+        ["UiKeySuspend", "Suspend / unsuspend triggers", "Suspend / unsuspend"],
+        ["UiKeyHideShow", "Hide / show the main window", "Hide / show window"],
+        ["UiKeyRecord", "Start / stop macro recording", "Record macro"],
+        ["UiKeyProfiles", "Open the profile switcher", "Profile switcher"],
+        ["UiKeyExit", "Exit ZxCMC", "Exit"]
     ]
+}
+
+; Short Settings-tab caption for a UI-function keybind row.
+UiKeyShort(setting) {
+    for , def in UiKeyFuncs() {
+        if (def[1] = setting)
+            return def[3]
+    }
+    return setting
 }
 
 UiKeyCaption(setting) {
@@ -2073,13 +2107,14 @@ UiKeyCaption(setting) {
     return setting
 }
 
-; One Settings row: caption + hotkey Edit (applies live on change)
-; + Clear button. Called from BuildMainGui (Settings tab).
+; One Settings row (right column of the Settings tab): short
+; caption + hotkey Edit (applies live on change) + Clear button.
+; Called from BuildMainGui (Settings tab).
 UiKeySettingsRow(g, setting, row) {
-    g.Add("Text", XC(10) YC(row) " w330 h24 " TransOpt() "", UiKeyCaption(setting))
-    App.Ui[setting] := g.Add("Edit", XC(350) YC(row) " w110 h22 c" App.Theme["Text"] " +Background" App.Theme["Control"], App.Settings[setting])
+    g.Add("Text", XC(360) YC(row) " w155 h24 " TransOpt() "", UiKeyShort(setting))
+    App.Ui[setting] := g.Add("Edit", XC(520) YC(row + 2) " w110 h22 c" App.Theme["Text"] " +Background" App.Theme["Control"], App.Settings[setting])
     App.Ui[setting].OnEvent("Change", OnUiKeyChanged)
-    App.Ui[setting "Clr"] := g.Add("Button", XC(468) YC(row - 2) " w60 h28" BtnBg(), "Clear")
+    App.Ui[setting "Clr"] := g.Add("Button", XC(636) YC(row) " w66 h28" BtnBg(), "Clear")
     App.Ui[setting "Clr"].OnEvent("Click", OnUiKeyClear)
 }
 
@@ -3276,7 +3311,7 @@ TransOpt() {
     return IsWindowsOS() ? "" : "+BackgroundTrans"
 }
 
-; * DDL/UpDown faces: GTK renders them themed and readable as-is, but
+; * DDL faces: GTK renders them themed and readable as-is, but
 ;   Keysharp's Windows backend leaves them at the SYSTEM face - with
 ;   the themed (white) font color their content is invisible (user
 ;   report: "uncolored"). Paint the dark control face on Windows
@@ -3554,34 +3589,47 @@ BuildMainGui() {
     App.Ui["PRenameBtn"].OnEvent("Click", ProfileRename)
 
     ; -- Tab 6: Settings --
+    ; * Two-column layout: eleven general rows on the left, the
+    ;   UI-function keybinds on the right. The old single-column
+    ;   stack ran 17 rows x 44px (750px+ inside the 820px tab) - on
+    ;   short screens InitialWinSize clamps the window below the tab
+    ;   height and everything after "advanced mode" was clipped into
+    ;   nothingness (user report). Two columns cap the stack at
+    ;   474px, which fits even the 600px minimum window.
     tabs.UseTab(6)
     App.CurTab := "Top"
+    ; --- left column: general settings (labels stay at x10, controls
+    ;     at x245; GuiSize anchors the control column to the right
+    ;     border on resize) ---
     row1 := 10
-    g.Add("Text", XC(10)  YC(row1) " w" lblW " h24 " TransOpt() "", "Repeat outputs while held (remaps only)")
-    App.Ui["RepeatBtn"] := g.Add("Button", XC(350) YC(row1 - 2) " w100 h28" BtnBg()
+    g.Add("Text", XC(10) YC(row1) " w230 h24 " TransOpt() "", "Repeat outputs while held")
+    App.Ui["RepeatBtn"] := g.Add("Button", XC(245) YC(row1 - 2) " w100 h28" BtnBg()
         , App.Settings["DoRepeatOutputs"] ? "Disable" : "Enable")   ; caption via Add text, later via .Text only (BUG-02)
     App.Ui["RepeatBtn"].OnEvent("Click", ToggleRepeat)
 
     row2 := row1 + rowH
-    g.Add("Text", XC(10)  YC(row2) " w" lblW " h24 " TransOpt() "", "Repeat buffer (ms)")
-    ; Keysharp: UpDowns are standalone NumericUpDown controls with no
-    ; buddy Edit, so one control replaces the old Edit+UpDown pair.
-    App.Ui["RepeatBufUD"] := g.Add("UpDown", XC(350)  YC(row2) " w100 h24 Range0-1000" FaceBg(), App.Settings["RepeatBuffer"])
-    App.Ui["RepeatBufUD"].OnEvent("Change", OnRepeatBufChange)
+    g.Add("Text", XC(10) YC(row2) " w230 h24 " TransOpt() "", "Repeat buffer (ms)")
+    ; * plain Edits instead of UpDowns: Keysharp's standalone
+    ;   NumericUpDown rendered as a bare number plus tiny spin arrows
+    ;   on GTK (user report). An Edit looks identical on both
+    ;   runtimes; the Change handler clamps out-of-range/garbage
+    ;   input (SafeInt), which the UpDown range check did anyway.
+    App.Ui["RepeatBuf"] := g.Add("Edit", XC(245) YC(row2 + 2) " w100 h22 c" App.Theme["Text"] " +Background" App.Theme["Control"], App.Settings["RepeatBuffer"])
+    App.Ui["RepeatBuf"].OnEvent("Change", OnRepeatBufChange)
 
     row3 := row2 + rowH
-    g.Add("Text", XC(10)  YC(row3) " w" lblW " h24 " TransOpt() "", "Repeat delay (ms)")
-    App.Ui["RepeatDelayUD"] := g.Add("UpDown", XC(350)  YC(row3) " w100 h24 Range0-500" FaceBg(), App.Settings["RepeatDelay"])
-    App.Ui["RepeatDelayUD"].OnEvent("Change", OnRepeatDelayChange)
+    g.Add("Text", XC(10) YC(row3) " w230 h24 " TransOpt() "", "Repeat delay (ms)")
+    App.Ui["RepeatDelay"] := g.Add("Edit", XC(245) YC(row3 + 2) " w100 h22 c" App.Theme["Text"] " +Background" App.Theme["Control"], App.Settings["RepeatDelay"])
+    App.Ui["RepeatDelay"].OnEvent("Change", OnRepeatDelayChange)
 
     row4 := row3 + rowH
-    g.Add("Text", XC(10)  YC(row4) " w" lblW " h24 " TransOpt() "", "Run at startup")
-    App.Ui["StartupBtn"] := g.Add("Button", XC(350) YC(row4 - 2) " w100 h28" BtnBg()
+    g.Add("Text", XC(10) YC(row4) " w230 h24 " TransOpt() "", "Run at startup")
+    App.Ui["StartupBtn"] := g.Add("Button", XC(245) YC(row4 - 2) " w100 h28" BtnBg()
         , App.Settings["DoStartup"] ? "Disable" : "Enable")
     App.Ui["StartupBtn"].OnEvent("Click", ToggleStartup)
 
     row5 := row4 + rowH
-    g.Add("Text", XC(10)  YC(row5) " w" lblW " h24 " TransOpt() "", "Shell for & commands")
+    g.Add("Text", XC(10) YC(row5) " w230 h24 " TransOpt() "", "Shell for & commands")
     shellNames := []
     shellIdx := 1
     for i, sh in App.Shells {
@@ -3591,60 +3639,53 @@ BuildMainGui() {
     }
     if (shellNames.Length = 0)
         shellNames.Push("cmd")   ; defensive: DetectShells guarantees one
-    App.Ui["ShellDDL"] := g.Add("DDL", XC(350) YC(row5 - 2) " w150 Choose" shellIdx FaceBg(), shellNames)
+    App.Ui["ShellDDL"] := g.Add("DDL", XC(245) YC(row5 - 2) " w110 Choose" shellIdx FaceBg(), shellNames)
     App.Ui["ShellDDL"].OnEvent("Change", OnShellDDLChange)
 
     row6 := row5 + rowH
-    g.Add("Text", XC(10)  YC(row6) " w" lblW " h24 " TransOpt() "", "Console window")
-    App.Ui["ShellVisBtn"] := g.Add("Button", XC(350) YC(row6 - 2) " w100 h28" BtnBg()
+    g.Add("Text", XC(10) YC(row6) " w230 h24 " TransOpt() "", "Console window")
+    App.Ui["ShellVisBtn"] := g.Add("Button", XC(245) YC(row6 - 2) " w100 h28" BtnBg()
         , App.Settings["ShellHidden"] ? "Hidden" : "Visible")
     App.Ui["ShellVisBtn"].OnEvent("Click", ToggleShellVis)
 
     row7 := row6 + rowH
-    g.Add("Text", XC(10)  YC(row7) " w" lblW " h24 " TransOpt() "", "Start as suspended (unsuspend manually to arm triggers)")
-    App.Ui["StartSuspBtn"] := g.Add("Button", XC(350) YC(row7 - 2) " w100 h28" BtnBg()
+    g.Add("Text", XC(10) YC(row7) " w230 h24 " TransOpt() "", "Start as suspended")
+    App.Ui["StartSuspBtn"] := g.Add("Button", XC(245) YC(row7 - 2) " w100 h28" BtnBg()
         , App.Settings["StartSuspended"] ? "Disable" : "Enable")
     App.Ui["StartSuspBtn"].OnEvent("Click", ToggleStartSuspended)
 
     row8 := row7 + rowH
-    g.Add("Text", XC(10)  YC(row8) " w" lblW " h24 " TransOpt() "", "Autosave (save after changes, silently)")
-    App.Ui["AutosaveBtn"] := g.Add("Button", XC(350) YC(row8 - 2) " w100 h28" BtnBg()
+    g.Add("Text", XC(10) YC(row8) " w230 h24 " TransOpt() "", "Autosave")
+    App.Ui["AutosaveBtn"] := g.Add("Button", XC(245) YC(row8 - 2) " w100 h28" BtnBg()
         , App.Settings["Autosave"] ? "Disable" : "Enable")
     App.Ui["AutosaveBtn"].OnEvent("Click", ToggleAutosave)
 
     row9 := row8 + rowH
-    g.Add("Text", XC(10)  YC(row9) " w" lblW " h24 " TransOpt() "", "Advanced mode (Send modes and advanced output options)")
-    App.Ui["AdvBtn"] := g.Add("Button", XC(350) YC(row9 - 2) " w100 h28" BtnBg()
+    g.Add("Text", XC(10) YC(row9) " w230 h24 " TransOpt() "", "Advanced mode")
+    App.Ui["AdvBtn"] := g.Add("Button", XC(245) YC(row9 - 2) " w100 h28" BtnBg()
         , App.Settings["AdvancedMode"] ? "Disable" : "Enable")
     App.Ui["AdvBtn"].OnEvent("Click", ToggleAdvancedMode)
 
     row10 := row9 + rowH
-    App.Ui["SendModeLbl"] := g.Add("Text", XC(10)  YC(row10) " w" lblW " h24 " TransOpt() "", "Default Send mode (advanced, per profile)")
-    App.Ui["SendModeDDL"] := g.Add("DDL", XC(350) YC(row10 - 2) " w150 Choose" SmLabelIndex(App.Settings["SendMode"]) FaceBg(), SmLabels())
+    App.Ui["SendModeLbl"] := g.Add("Text", XC(10) YC(row10) " w230 h24 " TransOpt() "", "Default Send mode (advanced)")
+    App.Ui["SendModeDDL"] := g.Add("DDL", XC(245) YC(row10 - 2) " w110 Choose" SmLabelIndex(App.Settings["SendMode"]) FaceBg(), SmLabels())
     App.Ui["SendModeDDL"].OnEvent("Change", OnSendModeChange)
     App.Ui["SendModeLbl"].Visible := App.Settings["AdvancedMode"]
     App.Ui["SendModeDDL"].Visible := App.Settings["AdvancedMode"]
 
-    ; --- UI-function keybinds + sound toggle (section 7d) ---
     row11 := row10 + rowH
-    g.Add("Text", XC(10) YC(row11) " w" lblW " h24 " TransOpt() "", "UI keybind sound effects (a distinct beep per function)")
-    App.Ui["UiSoundsBtn"] := g.Add("Button", XC(350) YC(row11 - 2) " w100 h28" BtnBg()
+    g.Add("Text", XC(10) YC(row11) " w230 h24 " TransOpt() "", "UI keybind sound effects")
+    App.Ui["UiSoundsBtn"] := g.Add("Button", XC(245) YC(row11 - 2) " w100 h28" BtnBg()
         , App.Settings["UiSounds"] ? "Disable" : "Enable")
     App.Ui["UiSoundsBtn"].OnEvent("Click", ToggleUiSounds)
 
-    row12 := row11 + rowH
-    g.Add("Text", XC(10) YC(row12) " w470 h24 " TransOpt() "", "Keybinds for UI functions - type a hotkey (e.g. ^!s); empty = off. A UI keybind overrides conflicting profile binds.")
-    row13 := row12 + rowH
-    UiKeySettingsRow(g, "UiKeySuspend", row13)
-    row14 := row13 + rowH
-    UiKeySettingsRow(g, "UiKeyHideShow", row14)
-    row15 := row14 + rowH
-    UiKeySettingsRow(g, "UiKeyRecord", row15)
-    row16 := row15 + rowH
-    UiKeySettingsRow(g, "UiKeyProfiles", row16)
-    row17 := row16 + rowH
-    UiKeySettingsRow(g, "UiKeyExit", row17)
-
+    ; --- right column: UI-function keybinds (section 7d) ---
+    g.Add("Text", XC(360) YC(10) " w330 h34 " TransOpt() "", "UI function keybinds - type a hotkey (e.g. ^!s).`nEmpty = off; a UI keybind overrides conflicting profile binds.")
+    UiKeySettingsRow(g, "UiKeySuspend", 56)
+    UiKeySettingsRow(g, "UiKeyHideShow", 100)
+    UiKeySettingsRow(g, "UiKeyRecord", 144)
+    UiKeySettingsRow(g, "UiKeyProfiles", 188)
+    UiKeySettingsRow(g, "UiKeyExit", 232)
 
     ; -- Tab 7: Usage Guide - split into INNER sub-tabs (user request:
     ;    the single scrolling stack overflowed the window) --
@@ -3805,6 +3846,15 @@ GuiSize(g, minMax, w, h) {
             App.Ui["ExitBtn"].Move(marginX, h - 74)   ; 10px above the status strip
         if App.Ui.Has("Status")
             App.Ui["Status"].Move(marginX, h - 34, w - marginX * 2, 24)
+        ; * right-edge anchoring (user request): the Settings-tab
+        ;   buttons, edits and dropdowns track the tab's right border
+        ;   as the window resizes instead of staying stuck at their
+        ;   design x; the TGM path edit follows. Delta-based (GetPos
+        ;   + dx) so the .ahk window-coordinate space and the .ks
+        ;   tab-relative space both stay consistent.
+        dx := tabW - 726
+        if (dx != 0)
+            AnchorSettingsControls(dx)
         ; CONTENT FIRST, tab control LAST: on GTK the tab control's
         ; shrink gets clamped by its current content, so resizing
         ; the lists before the tab lets both shrink (user report:
@@ -3877,14 +3927,42 @@ GuiSize(g, minMax, w, h) {
     }
 }
 
+; * Shift the Settings-tab control columns (and the TGM path edit)
+;   horizontally by dx so their right edges track the tab's right
+;   border on window resize. Labels stay left-anchored. 726 is the
+;   design tab width at Consts.WinW 900 (w - contentX - marginX) -
+;   MUST match GuiSize's tabW math (D-06 mirror rule).
+AnchorSettingsControls(dx) {
+    names := ["RepeatBtn", "RepeatBuf", "RepeatDelay", "StartupBtn", "ShellDDL"
+        , "ShellVisBtn", "StartSuspBtn", "AutosaveBtn", "AdvBtn", "SendModeDDL"
+        , "UiSoundsBtn", "UiKeySuspend", "UiKeySuspendClr", "UiKeyHideShow"
+        , "UiKeyHideShowClr", "UiKeyRecord", "UiKeyRecordClr", "UiKeyProfiles"
+        , "UiKeyProfilesClr", "UiKeyExit", "UiKeyExitClr", "TgmPath"]
+    for , nm in names {
+        try {
+            if !App.Ui.Has(nm)
+                continue
+            cx := 0, cy := 0, cw2 := 0, ch2 := 0
+            App.Ui[nm].GetPos(&cx, &cy, &cw2, &ch2)
+            App.Ui[nm].Move(cx + dx, cy, cw2, ch2)
+        } catch as ErrA {
+            LogError("anchor " nm ": " ErrA.Message)
+        }
+    }
+}
+
 ; Tooltips (UI 5): Tips class from the facts file, applied to the
 ; Repeat/Startup buttons, the shell controls and the filter boxes.
 InstallTips() {
     Tips.Init(App.MainGui)
-    Tips.AddTip(App.Ui["RepeatBtn"], "While held, a remapped key keeps repeating its output (uses the buffer/delay settings).")
-    Tips.AddTip(App.Ui["StartupBtn"], "Create or remove the Startup-folder shortcut. Requires administrator privileges.")
+    Tips.AddTip(App.Ui["RepeatBtn"], "While held, a remapped key keeps repeating its output (remaps only; uses the buffer/delay settings).")
+    Tips.AddTip(App.Ui["StartupBtn"], "Create or remove the per-user Startup shortcut (no admin privileges needed).")
     Tips.AddTip(App.Ui["ShellDDL"], "Shell used for & command actions; the list shows the shells detected on this device.")
     Tips.AddTip(App.Ui["ShellVisBtn"], "Show or hide the console window when & commands run.")
+    Tips.AddTip(App.Ui["StartSuspBtn"], "Start with all trigger interception paused; unsuspend manually to arm the triggers.")
+    Tips.AddTip(App.Ui["AutosaveBtn"], "Save keybinds.cfg automatically after every change, silently.")
+    Tips.AddTip(App.Ui["AdvBtn"], "Reveals the default Send mode (per profile) and the advanced output options.")
+    Tips.AddTip(App.Ui["UiSoundsBtn"], "Play a distinct confirmation beep for every UI-function keybind.")
     Tips.AddTip(App.Ui["FilterCmd"], "Type to filter the command list by key, command or window scope.")
     Tips.AddTip(App.Ui["FilterKey"], "Type to filter the remap list by key, output or window scope.")
 }
@@ -4029,16 +4107,16 @@ ToggleRepeat(*) {
     SetStatus(App.Settings["DoRepeatOutputs"] ? "Repeat while held: on" : "Repeat while held: off")
 }
 
-; Idempotent integer sync from the UpDown controls' Change event
+; Idempotent integer sync from the number-field Change events
 ; (extra-defect fix retained: the old Submit(false) result was
 ; discarded, values never synced).
 SyncEditSetting(settingKey, editName, minV, maxV) {
     if !App.Ui.Has(editName)
         return
-    ; the UpDown/NumericUpDown Value may arrive as an Integer, a
-    ; plain string or (Keysharp) decimal text like "250.0" - parse
-    ; defensively (garbage reads as below-range, then clamps to min)
-    v := SafeInt(App.Ui[editName].Value, minV - 1)
+    ; the Edit Text may arrive as an Integer, a plain string or
+    ; decimal text like "250.0" - parse defensively (garbage reads
+    ; as below-range, then clamps to min)
+    v := SafeInt(App.Ui[editName].Text, minV - 1)
     if (v < minV)
         v := minV
     if (v > maxV)
@@ -4048,11 +4126,11 @@ SyncEditSetting(settingKey, editName, minV, maxV) {
 }
 
 OnRepeatBufChange(*) {
-    SyncEditSetting("RepeatBuffer", "RepeatBufUD", 0, 1000)
+    SyncEditSetting("RepeatBuffer", "RepeatBuf", 0, 1000)
 }
 
 OnRepeatDelayChange(*) {
-    SyncEditSetting("RepeatDelay", "RepeatDelayUD", 0, 500)
+    SyncEditSetting("RepeatDelay", "RepeatDelay", 0, 500)
 }
 
 ; Startup toggle (BUG-03): the flag flips ONLY after the file op
@@ -4197,10 +4275,10 @@ RefreshSettingsWidgets() {
             App.Ui["ShellVisBtn"].Text := App.Settings["ShellHidden"] ? "Hidden" : "Visible"
         if App.Ui.Has("RepeatBtn")
             App.Ui["RepeatBtn"].Text := App.Settings["DoRepeatOutputs"] ? "Disable" : "Enable"
-        if App.Ui.Has("RepeatBufUD")
-            App.Ui["RepeatBufUD"].Value := App.Settings["RepeatBuffer"]
-        if App.Ui.Has("RepeatDelayUD")
-            App.Ui["RepeatDelayUD"].Value := App.Settings["RepeatDelay"]
+        if App.Ui.Has("RepeatBuf")
+            App.Ui["RepeatBuf"].Text := String(App.Settings["RepeatBuffer"])
+        if App.Ui.Has("RepeatDelay")
+            App.Ui["RepeatDelay"].Text := String(App.Settings["RepeatDelay"])
         if App.Ui.Has("SendModeDDL")
             App.Ui["SendModeDDL"].Choose(SmLabelIndex(App.Settings["SendMode"]))
         ; UI-keybind controls are global settings, but keep every tab
@@ -6609,7 +6687,7 @@ SetProfileView(name) {
     for , k in ["DoRepeatOutputs", "RepeatBuffer", "RepeatDelay", "ShellHidden"] {
         if ps.Has(k) {
             ; ! hand-edited set: lines can carry anything ("abcd", "-13");
-            ;   sanitize before the values reach Sleep()/the UpDowns
+            ;   sanitize before the values reach Sleep()/the number fields
             v := SafeInt(ps[k], -1)
             if (k = "DoRepeatOutputs" || k = "ShellHidden")
                 App.Settings[k] := (v = 1) ? 1 : 0

@@ -18,7 +18,7 @@ Keysharp is a .NET-based reimplementation of AutoHotkey v2 (currently targeting 
 Pre-built binaries are attached to GitHub **Releases**, produced for every tagged commit (`v*`) by [GitHub Actions](.github/workflows/build.yml), version-stamped with the tag (e.g. `v0.1.0-beta`):
 
 - **Assemblies** (compiled once on Windows — Keysharp `.cks` output is platform-independent and cross-compatible): `zxcmc-ks-<tag>.cks` (the cross-platform Keysharp source) and `zxcmc-ahk-<tag>.cks` (the Windows-oriented `.ahk`; it runs through Keysharp on other platforms but is not designed for them).
-- **Standalone binaries** (one runner per target OS, since Keysharp cannot cross-compile; built only from the cross-platform `.ks`): `zxcmc-full-{linux,windows,macos}-<tag>.{tar.gz,zip}` — executable + all required runtime DLLs — and `zxcmc-min-{linux,windows,macos}-<tag>.{tar.gz,zip}`, the minimal standalone build, same shape.
+- **Standalone binaries** (one runner per target OS, since Keysharp cannot cross-compile; built only from the cross-platform `.ks`): `zxcmc-{linux,windows,macos}-<tag>.{tar.gz,zip}` — executable + all required runtime DLLs. One binary per platform: the compiled executables are identical apart from the target/compiler host, so the old full/min split was dropped.
 
 ---
 
@@ -190,7 +190,7 @@ The complete tour — sidebar buttons, binding editing, profiles, the export/imp
 | Path | Purpose |
 |---|---|
 | `zxcmc.ahk` | The original implementation (~6000 lines; class-based state, hotkey engine, GUI, tray, config I/O). Runs under Keysharp and plain AutoHotkey v2.0. |
-| `zxcmc.ks` | The Keysharp cross-platform port — a mechanical mirror of the `.ahk` plus platform branches (`#if WINDOWS` guards, runtime OS detection, restructured UpDown controls) so the two stay diffable. |
+| `zxcmc.ks` | The Keysharp cross-platform port — a mechanical mirror of the `.ahk` plus platform branches (`#if WINDOWS` guards, runtime OS detection, deferred hotkey registration) so the two stay diffable. |
 | `.github/workflows/build.yml` | CI: validates both scripts and compiles them with Keysharp on Windows, Linux and macOS runners; tag builds are attached to Releases. |
 | `examples/` | Titled examples for the configuration files created at runtime. |
 | `icons/` | Row icons for the list views — `gear.ico` (command bindings), `keyboard.ico` (key remaps). |
@@ -206,7 +206,7 @@ The complete tour — sidebar buttons, binding editing, profiles, the export/imp
 3. **Startup toggle off-Windows**: Keysharp's `FileCreateShortcut` writes freedesktop `.desktop` launcher entries whose generated filename may not match the existence check — the toggle's initial state may need path adjustment per platform (Windows works properly).
 4. **ListView theming** via Win32 LVM messages is compiled out off-Windows (GTK treeview); only the `+Background` GUI option remains.
 5. **Tooltips** (settings controls, filter boxes) are Windows-only — absent elsewhere, never fatal.
-6. **UpDown UI** differs: Keysharp UpDowns are standalone NumericUpDown controls (no buddy Edit), so the Settings tab looks slightly different in the `.ks`.
+6. **Global hotkeys off-Windows need `keysharp-input`**: on Linux the low-level keyboard/mouse hooks are provided by the separate `keysharp-input` system component (installed by Keysharp's `keysharp-linux-setup.sh`). When it is missing or unreachable, Keysharp pops a continuable warning dialog after the main window appears and hotkeys/hotstrings will not fire; ZxCMC defers all hotkey registration until after the UI loop starts precisely so that dialog can never block startup (the compiled executable used to freeze pre-window and refuse SIGTERM in that situation).
 7. **`Sleep()`** uses `Application.DoEvents()` internally in Keysharp — the repeat-while-held loop and recorder should still work but warrant smoke-testing.
 8. **MsgBox** modality options are ignored, and **TrayTip** notifications degrade to the status strip off-Windows (Keysharp).
 9. **Macro Builder window resizing** is not implemented under Linux/GTK yet; the fixed 820×536 layout is used.

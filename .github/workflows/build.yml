@@ -183,25 +183,23 @@ jobs:
           "$cli" --validate "$GITHUB_WORKSPACE/zxcmc.ks"
           # standalone binaries come from the cross-platform .ks only;
           # the .ahk ships exclusively as the zxcmc-ahk-<tag>.cks assembly.
-          # Keysharp >= 0.0.0.19: --compile:exe builds a single-file
-          # executable; the "min" variant omits the parser/compiler
-          # components (equivalent to the old --compile exe-min).
-          for src in zxcmc.ks; do
-            name="zxcmc-ks"
-            "$cli" --compile:exe --dest "$GITHUB_WORKSPACE/$out/exe/$name/${name}${{ matrix.exeext }}" "$GITHUB_WORKSPACE/$src"
-            "$cli" --compile:exe --without-compiler --without-parser --dest "$GITHUB_WORKSPACE/$out/exe-min/$name/${name}${{ matrix.exeext }}" "$GITHUB_WORKSPACE/$src"
-          done
+          # ONE binary per platform: the compiled executables are
+          # identical apart from target/compiler host, so the old
+          # full/min split (the min variant omitted the parser/compiler
+          # components) is gone - only the standard --compile:exe build
+          # is shipped.
+          name="zxcmc-ks"
+          "$cli" --compile:exe --dest "$GITHUB_WORKSPACE/$out/exe/$name/${name}${{ matrix.exeext }}" "$GITHUB_WORKSPACE/zxcmc.ks"
 
       - name: Package executables
         shell: bash
         run: |
           out="dist/${{ matrix.slug }}"
           case "${{ matrix.pkg }}" in
-            zip) pwsh -NoProfile -Command "Compress-Archive -Path '$out/exe/*' -DestinationPath '$out/zxcmc-full-${{ matrix.slug }}-${{ github.ref_name }}.zip'; Compress-Archive -Path '$out/exe-min/*' -DestinationPath '$out/zxcmc-min-${{ matrix.slug }}-${{ github.ref_name }}.zip'" ;;
-            *)   tar -czf "$out/zxcmc-full-${{ matrix.slug }}-${{ github.ref_name }}.tar.gz" -C "$out/exe" .
-                 tar -czf "$out/zxcmc-min-${{ matrix.slug }}-${{ github.ref_name }}.tar.gz"  -C "$out/exe-min" . ;;
+            zip) pwsh -NoProfile -Command "Compress-Archive -Path '$out/exe/*' -DestinationPath '$out/zxcmc-${{ matrix.slug }}-${{ github.ref_name }}.zip'" ;;
+            *)   tar -czf "$out/zxcmc-${{ matrix.slug }}-${{ github.ref_name }}.tar.gz" -C "$out/exe" . ;;
           esac
-          rm -rf "$out/exe" "$out/exe-min"
+          rm -rf "$out/exe"
           ls -R "$out" 
 
       - name: Attach binaries to the release

@@ -263,13 +263,18 @@ ending character (space, Enter, etc.).
 
 ## The Settings tab
 
+The tab is arranged in **two columns** so the whole page fits even short
+screens: general settings on the left, the UI-function keybinds on the
+right. On window resize the buttons, number fields and dropdowns anchor to
+the tab's right border; the labels stay put.
+
 All settings marked *per profile* are stored inside the profile and switch
 with it:
 
 | Setting | Scope | Notes |
 |---|---|---|
 | Repeat outputs while held (remaps only) | per profile | Repeat a remap's output while the trigger stays down |
-| Repeat buffer / delay (ms) | per profile | Tuning for the repeat loop |
+| Repeat buffer / delay (ms) | per profile | Tuning for the repeat loop; plain number fields - out-of-range or garbage input is clamped on change (buffer 0-1000, delay 0-500) |
 | Run at startup | machine | Writes a per-user Startup-folder shortcut (Windows: `.lnk`; elsewhere a freedesktop `.desktop` entry whose generated name may not match the toggle's check) |
 | Shell for & commands | per profile | cmd.exe / PowerShell on Windows; on Linux/macOS the list is discovered from the system |
 | Console visibility | per profile | Whether `&` commands open a console window |
