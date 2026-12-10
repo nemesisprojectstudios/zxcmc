@@ -647,6 +647,7 @@ StyleListView(LV) {
 ApplyTheme() {
     if !IsObject(App.MainGui)
         return
+#if WINDOWS
     ; * the window background: the docs accept the bare 6-digit hex
     ;   form, but a Keysharp-Windows run stayed WHITE with the dark
     ;   preset and Auto=0 (user report) - either the string form was
@@ -683,6 +684,12 @@ ApplyTheme() {
     } catch as ErrT {
         LogError("transparency: " ErrT.Message)
     }
+#endif
+    ; * off-Windows nothing is applied at all: the GTK backend ignores
+    ;   Gui.BackColor (the page renders native white), and the dark
+    ;   preset's control colors on that white page are what mangled
+    ;   the Settings tab (user report). Native look, native colors,
+    ;   always readable - same rule as BtnBg()/FaceBg().
     StyleListView(App.LV_Cmd)
     StyleListView(App.LV_Key)
 }
@@ -1708,18 +1715,99 @@ LinuxHotkeysBlocked() {
 #if LINUX
     static notified := false
     sock := EnvGet("KEYSHARP_INPUT_SOCKET")
-    if (sock != "" && FileExist(sock))
-        return false
-    if FileExist("/run/keysharp-input/keysharp-input.sock")
-        return false
+    if (sock = "" || !FileExist(sock)) {
+        if !FileExist("/run/keysharp-input/keysharp-input.sock") {
+            if !notified {
+                notified := true
+                LogError("keysharp-input not found (no control socket) - global hotkeys/hotstrings disabled; every Linux Hotkey() call needs that system component")
+                try TrayTip("keysharp-input not found - global hotkeys are disabled. Install the keysharp-input system component (see error.log).", App.Name, "Icon!")
+            }
+            return true
+        }
+    }
+    ; * polkit authorization guard (user report, v0.2.4): a GUI-launched
+    ;   executable requested input authorization but no polkit dialog
+    ;   appeared, and the request blocked forever - the freeze. Launched
+    ;   from a terminal, pkttyagent asks for the password in the CLI and
+    ;   everything works. Background: keysharp-input keys its permanent
+    ;   grant to the EXECUTABLE IDENTITY, and compiled executables are
+    ;   user-writable - every rebuilt binary needs one renewed
+    ;   authorization. Registering hotkeys with neither a stored grant,
+    ;   nor a graphical polkit agent, nor a controlling terminal would
+    ;   block on that invisible prompt, so probe for all three (grant
+    ;   first: it makes later GUI launches prompt-free) and skip
+    ;   registration with instructions when none applies.
+    if (PermInputGrantExists())
+        return false   ; terminal authorization stored - no prompt needed
+    if (PolkitAgentRunning())
+        return false   ; a GUI agent will show the dialog
+    if (HasControllingTerminal())
+        return false   ; pkttyagent will prompt in the CLI (runtime's own fallback)
     if !notified {
         notified := true
-        LogError("keysharp-input not found (no control socket) - global hotkeys/hotstrings disabled; every Linux Hotkey() call needs that system component")
-        try TrayTip("keysharp-input not found - global hotkeys are disabled. Install the keysharp-input system component (see error.log).", App.Name, "Icon!")
+        LogError("no polkit agent, no stored input grant, no terminal - global hotkey registration skipped (it would block forever on an invisible authorization prompt). Fix: start ZxCMC once from a TERMINAL and enter the password at the CLI prompt - the grant is stored permanently for this executable; or run a polkit authentication agent in your desktop session. Verify grants with: keysharp-input permissions list")
+        try TrayTip("Global hotkeys need one-time authorization: start ZxCMC once from a terminal (the password prompt lands in the CLI) or run a polkit agent in your session - see error.log.", App.Name, "Icon!")
     }
     return true
 #else
     return false
+#endif
+}
+
+; True when the keysharp-input grant store already holds an input
+; grant (user report v0.2.4). A one-time terminal authorization
+; persists here, so later GUI launches must not prompt - and must not
+; be blocked by the probe above. Best effort: lists the store and
+; looks for the input scopes; any failure counts as "no evidence".
+PermInputGrantExists() {
+#if LINUX
+    out := RunCapture("timeout 5 keysharp-input permissions list")
+    return (out != "" && (InStr(out, "input-monitoring") || InStr(out, "input-control")))
+#else
+    return false
+#endif
+}
+
+; True when a graphical polkit authentication agent process is running
+; in this session (then the authorization dialog can actually appear).
+; Must NOT match the system polkitd daemon (always present) - only
+; per-session agents whose name contains both parts. Best effort.
+PolkitAgentRunning() {
+#if LINUX
+    out := RunCapture("timeout 3 pgrep -af 'polkit.*agent|agent.*polkit'")
+    return (out != "")
+#else
+    return false
+#endif
+}
+
+; True when this process has a controlling terminal on stdin - then
+; Keysharp's pkttyagent fallback can take the password in the CLI
+; (user report v0.2.4: that is why terminal launches work).
+HasControllingTerminal() {
+#if LINUX
+    return (RunCapture("test -t 0 && echo tty") != "")
+#else
+    return false
+#endif
+}
+
+; Run a shell command and capture stdout (Linux diagnostics probes).
+; Returns "" on any failure - probes must never throw nor block.
+RunCapture(cmd) {
+#if LINUX
+    out := ""
+    try {
+        f := A_Temp "/zxcmc_probe_" A_TickCount ".txt"
+        RunWait("/bin/sh -c '" cmd " > " f " 2>/dev/null'", , "Hide")
+        out := FileRead(f, "UTF-8")
+        try FileDelete(f)
+    } catch {
+        out := ""
+    }
+    return out
+#else
+    return ""
 #endif
 }
 
@@ -2356,7 +2444,7 @@ UiKeyCaption(setting) {
 ; Called from BuildMainGui (Settings tab).
 UiKeySettingsRow(g, setting, row) {
     g.Add("Text", XC(360) YC(row) " w155 h24 " TransOpt() "", UiKeyShort(setting))
-    App.Ui[setting] := g.Add("Edit", XC(520) YC(row + 2) " w110 h22 c" App.Theme["Text"] " +Background" App.Theme["Control"], App.Settings[setting])
+    App.Ui[setting] := g.Add("Edit", XC(520) YC(row + 2) " w110 h22 " EditColors(), App.Settings[setting])
     App.Ui[setting].OnEvent("Change", OnUiKeyChanged)
     App.Ui[setting "Clr"] := g.Add("Button", XC(636) YC(row) " w66 h28" BtnBg(), "Clear")
     App.Ui[setting "Clr"].OnEvent("Click", OnUiKeyClear)
@@ -2550,7 +2638,7 @@ ShowProfilePopup() {
         names.Push(name)
     g := Gui("+AlwaysOnTop -MaximizeBox +OwnDialogs", App.Name " - Switch profile")
     App.ProfilePop := g
-    g.BackColor := App.Theme["Background"]
+    SetWinBg(g)
     ThemedFont(g, "s10 c" App.Theme["Text"])
     g.Add("Text", "x12 y10 w216 h22 " TransOpt() "", "Active: " App.ActiveProfile)
     y := 40
@@ -3290,7 +3378,7 @@ TgmRunImport(file) {
     ; fires while the import thread sleeps between macros, so the
     ; interpreter yields per macro to keep it spinning.
     spin := Gui("-MinimizeBox +OwnDialogs", App.Name " - TGM import")
-    spin.BackColor := App.Theme["Background"]
+    SetWinBg(spin)
     ThemedFont(spin, "s10 c" App.Theme["Text"])
     lbl := spin.Add("Text", "x24 y20 w300 h24", "Interpreting |")
     App.TgmSpinLbl := lbl
@@ -3374,7 +3462,7 @@ TgmShowResults() {
     TgmResClose()               ; single instance
     g := Gui("-MaximizeBox +OwnDialogs", App.Name " - TGM import results")
     App.TgmResGui := g
-    g.BackColor := App.Theme["Background"]
+    SetWinBg(g)
     ThemedFont(g, "s10 c" App.Theme["Text"])
     g.Add("Text", "x12 y10 w856 h64 -Wrap", App.TgmBriefTxt)
     lv := g.Add("ListView", "x12 y82 w856 h264 Checked NoSortHdr +Background" App.Theme["Background"]
@@ -3395,7 +3483,7 @@ TgmShowResults() {
     lv.OnEvent("DoubleClick", TgmResDetail)
     App.TgmResLV := lv
     g.Add("Text", "x12 y354 w856 h20", "Sequence preview (double-click a row):")
-    App.TgmResDetail := g.Add("Edit", "x12 y376 w856 h96 ReadOnly Multi -Wrap c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    App.TgmResDetail := g.Add("Edit", "x12 y376 w856 h96 ReadOnly Multi -Wrap " EditColors(), "")
     pb := g.Add("Button", "x648 y482 w110 h30 Default" BtnBg(), "Proceed")
     pb.OnEvent("Click", TgmResProceed)
     cb := g.Add("Button", "x768 y482 w100 h30" BtnBg(), "Cancel")
@@ -3547,11 +3635,26 @@ UiFont() {
 
 ; Themed SetFont; omits the family when none resolved.
 SetUIThemeFont(g, opts) {
+#if WINDOWS
     f := UiFont()
     if (f = "")
         g.SetFont(opts)
     else
         g.SetFont(opts, f)
+#else
+    ; * strip the font color: GTK ignores the themed window background
+    ;   (the page renders native white) while the font color applies -
+    ;   the dark preset's white text was invisible on it (user report:
+    ;   Settings labels gone). Off-Windows keep the native text color.
+    p := InStr(opts, " c")
+    if (p)
+        opts := SubStr(opts, 1, p - 1)
+    f := UiFont()
+    if (f = "")
+        g.SetFont(opts)
+    else
+        g.SetFont(opts, f)
+#endif
 }
 
 ; Button/CheckBox face color for theme contrast (a11y P1-1): the GUI
@@ -3597,7 +3700,11 @@ IsWindowsOS() {
 ;   reliable choice; visually identical, since no Text sits over a
 ;   Picture.
 TransOpt() {
-    return IsWindowsOS() ? "" : "+BackgroundTrans"
+    ; * was "+BackgroundTrans" off-Windows: on GTK that made themed
+    ;   Text labels vanish entirely (white-on-white with the dark
+    ;   preset; user report). Plain labels are transparent on GTK
+    ;   anyway, so no option is passed on any platform now.
+    return ""
 }
 
 ; * DDL faces: GTK renders them themed and readable as-is, but
@@ -3607,6 +3714,43 @@ TransOpt() {
 ;   only; GTK keeps its native look (user requirement).
 FaceBg() {
     return IsWindowsOS() ? " +Background" App.Theme["Control"] : ""
+}
+
+; Edit-field color options (a11y P1-1 family). Windows: themed font on
+; the dark control face. Off-Windows: pass NOTHING - the GTK backend
+; honors Edit backgrounds while IGNORING the window BackColor (the
+; page renders native white), so the dark preset produced near-black
+; edit boxes with invisible white labels on that white page (user
+; report: the Settings tab mangled - fields "missing", only the Clear
+; buttons forming their own column). GTK's native light controls are
+; readable as-is; the same rule BtnBg()/FaceBg() already follow.
+EditColors(bg := "Control") {
+#if WINDOWS
+    return " c" App.Theme["Text"] " +Background" App.Theme[bg]
+#else
+    return ""
+#endif
+}
+
+; Window background: Windows paints the themed color. The GTK backend
+; ignores Gui.BackColor (the page stays native white), and painting
+; dark CONTROLS onto that white page is what mangled the Settings tab
+; (user report) - off-Windows keep the fully native look (same rule as
+; BtnBg()/FaceBg()).
+SetWinBg(g) {
+#if WINDOWS
+    g.BackColor := App.Theme["Background"]
+#endif
+}
+
+; Explicit text-color option (Status strip, tab labels, hint texts).
+; Off-Windows native text colors only - see EditColors().
+TextColorOpt(key := "Text") {
+#if WINDOWS
+    return " c" App.Theme[key]
+#else
+    return ""
+#endif
 }
 
 ; Shared themed SetFont wrapper so GUI-building code is byte-identical
@@ -3748,7 +3892,7 @@ BuildMainGui() {
     ; * early background: some backends only honor Gui.BackColor while
     ;   the window is still control-free (WinForms snapshot); the
     ;   verified assignment still happens in ApplyTheme.
-    try g.BackColor := App.Theme["Background"]
+    try SetWinBg(g)
     App.Ui := Map()
     SetUIThemeFont(g, "s10 c" App.Theme["Text"])
 
@@ -3795,7 +3939,7 @@ BuildMainGui() {
     App.Ui["ExitBtn"].OnEvent("Click", DoExit)
 
     ; ---- tabs ----
-    tabs := g.Add("Tab3", "x" contentX " y" contentY " w" contentW " h" tabH " AltSubmit c" App.Theme["Text"]
+    tabs := g.Add("Tab3", "x" contentX " y" contentY " w" contentW " h" tabH " AltSubmit" TextColorOpt()
         , ["Command Mapper", "Key Remapper", "Hotstrings", "Macros", "Profiles", "Settings", "Usage Guide", "TGM import"])
     App.Ui["Tab"] := tabs
     RememberTabBase("Top", tabs)
@@ -3810,7 +3954,7 @@ BuildMainGui() {
     App.CurTab := "Top"
     inW := contentW - 20                   ; in-tab content width
     g.Add("Text", XC(10) YC(46) " w44 h22 " TransOpt() "", "Filter:")
-    App.Ui["FilterCmd"] := g.Add("Edit", XC(60) " yp w240 h22 c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    App.Ui["FilterCmd"] := g.Add("Edit", XC(60) " yp w240 h22 " EditColors(), "")
     App.Ui["FilterCmd"].OnEvent("Change", OnFilterCmdChange)
     App.LV_Cmd := g.Add("ListView", XC(10) YC(82) " w" inW " h" lvH " NoSortHdr +Background" App.Theme["Background"]
         , ["Key", "Command", "Status", "Window"])
@@ -3820,7 +3964,7 @@ BuildMainGui() {
     App.LV_Cmd.ModifyCol(4, 150)
     App.LV_Cmd.OnEvent("DoubleClick", LvDoubleClick)
     App.LV_Cmd.OnEvent("ContextMenu", LvContextMenu)
-    App.Ui["EmptyCmd"] := g.Add("Text", XC(10) YC(82 + (lvH // 2) - 11) " w" inW " h22 c" App.Theme["Hint"] " " TransOpt() " Center"
+    App.Ui["EmptyCmd"] := g.Add("Text", XC(10) YC(82 + (lvH // 2) - 11) " w" inW " h22" TextColorOpt("Hint") " " TransOpt() " Center"
         , "No bindings yet")
     App.Ui["EmptyCmd"].Visible := false
 
@@ -3828,7 +3972,7 @@ BuildMainGui() {
     tabs.UseTab(2)
     App.CurTab := "Top"
     g.Add("Text", XC(10) YC(46) " w44 h22 " TransOpt() "", "Filter:")
-    App.Ui["FilterKey"] := g.Add("Edit", XC(60) " yp w240 h22 c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    App.Ui["FilterKey"] := g.Add("Edit", XC(60) " yp w240 h22 " EditColors(), "")
     App.Ui["FilterKey"].OnEvent("Change", OnFilterKeyChange)
     App.LV_Key := g.Add("ListView", XC(10) YC(82) " w" inW " h" lvH " NoSortHdr +Background" App.Theme["Background"]
         , ["Key", "Output", "Status", "Window"])
@@ -3838,7 +3982,7 @@ BuildMainGui() {
     App.LV_Key.ModifyCol(4, 150)
     App.LV_Key.OnEvent("DoubleClick", LvDoubleClick)
     App.LV_Key.OnEvent("ContextMenu", LvContextMenu)
-    App.Ui["EmptyKey"] := g.Add("Text", XC(10) YC(82 + (lvH // 2) - 11) " w" inW " h22 c" App.Theme["Hint"] " " TransOpt() " Center"
+    App.Ui["EmptyKey"] := g.Add("Text", XC(10) YC(82 + (lvH // 2) - 11) " w" inW " h22" TextColorOpt("Hint") " " TransOpt() " Center"
         , "No bindings yet")
     App.Ui["EmptyKey"].Visible := false
 
@@ -3867,7 +4011,7 @@ BuildMainGui() {
     App.Ui["PImportBtn"].OnEvent("Click", ProfileImport)
     ; row 5: rename target field (Rename uses this name)
     g.Add("Text", XC(10) YC(220) " w460 h20 " TransOpt() "", "Rename target: type the new name for the ACTIVE profile:")
-    App.Ui["ProfNameEdit"] := g.Add("Edit", XC(10) YC(260) " w200 h22 vProfName c" App.Theme["Text"] " +Background" App.Theme["Control"], App.ActiveProfile)
+    App.Ui["ProfNameEdit"] := g.Add("Edit", XC(10) YC(260) " w200 h22 vProfName " EditColors(), App.ActiveProfile)
     App.Ui["PRenameBtn"] := g.Add("Button", XC(220) YC(260) " w100 h28" BtnBg(), "Rename")
     App.Ui["PRenameBtn"].OnEvent("Click", ProfileRename)
 
@@ -3897,12 +4041,12 @@ BuildMainGui() {
     ;   on GTK (user report). An Edit looks identical on both
     ;   runtimes; the Change handler clamps out-of-range/garbage
     ;   input (SafeInt), which the UpDown range check did anyway.
-    App.Ui["RepeatBuf"] := g.Add("Edit", XC(245) YC(row2 + 2) " w100 h22 c" App.Theme["Text"] " +Background" App.Theme["Control"], App.Settings["RepeatBuffer"])
+    App.Ui["RepeatBuf"] := g.Add("Edit", XC(245) YC(row2 + 2) " w100 h22 " EditColors(), App.Settings["RepeatBuffer"])
     App.Ui["RepeatBuf"].OnEvent("Change", OnRepeatBufChange)
 
     row3 := row2 + rowH
     g.Add("Text", XC(10) YC(row3) " w230 h24 " TransOpt() "", "Repeat delay (ms)")
-    App.Ui["RepeatDelay"] := g.Add("Edit", XC(245) YC(row3 + 2) " w100 h22 c" App.Theme["Text"] " +Background" App.Theme["Control"], App.Settings["RepeatDelay"])
+    App.Ui["RepeatDelay"] := g.Add("Edit", XC(245) YC(row3 + 2) " w100 h22 " EditColors(), App.Settings["RepeatDelay"])
     App.Ui["RepeatDelay"].OnEvent("Change", OnRepeatDelayChange)
 
     row4 := row3 + rowH
@@ -3975,7 +4119,7 @@ BuildMainGui() {
     tabs.UseTab(7)
     App.CurTab := "Top"
     SetUIThemeFont(g, "s8 c" App.Theme["Text"])
-    guide := g.Add("Tab3", XC(4) YC(18) " w" (contentW - 8) " h" (tabH - 36) " c" App.Theme["Text"]
+    guide := g.Add("Tab3", XC(4) YC(18) " w" (contentW - 8) " h" (tabH - 36) TextColorOpt()
         , ["Getting Started", "Keys & Remaps", "Commands & Shells", "Macros & Builder", "Hotstrings & Pixel", "Profiles", "Window & Files"])
     App.Ui["GuideTabs"] := guide
     RememberTabBase("Guide", guide)
@@ -4025,7 +4169,7 @@ BuildMainGui() {
     App.LV_Hotstrings.ModifyCol(2, lvW - 200 - 90 - 26)
     App.LV_Hotstrings.ModifyCol(3, 90)
     App.LV_Hotstrings.OnEvent("DoubleClick", HsDoubleClick)
-    App.Ui["EmptyHs"] := g.Add("Text", XC(10) YC(82 + (lvH // 2) - 11) " w" inW " h22 c" App.Theme["Hint"] " " TransOpt() " Center"
+    App.Ui["EmptyHs"] := g.Add("Text", XC(10) YC(82 + (lvH // 2) - 11) " w" inW " h22" TextColorOpt("Hint") " " TransOpt() " Center"
         , "No hotstrings yet - press New...")
     App.Ui["EmptyHs"].Visible := false
 
@@ -4050,7 +4194,7 @@ BuildMainGui() {
     App.LV_Macros.ModifyCol(2, 60)
     App.LV_Macros.ModifyCol(3, lvW - 170 - 60 - 26)
     App.LV_Macros.OnEvent("DoubleClick", MacroDoubleClick)
-    App.Ui["EmptyMac"] := g.Add("Text", XC(10) YC(82 + (lvH // 2) - 11) " w" inW " h22 c" App.Theme["Hint"] " " TransOpt() " Center"
+    App.Ui["EmptyMac"] := g.Add("Text", XC(10) YC(82 + (lvH // 2) - 11) " w" inW " h22" TextColorOpt("Hint") " " TransOpt() " Center"
         , "No macros yet - press Builder...")
     App.Ui["EmptyMac"].Visible := false
     tabs.UseTab()
@@ -4065,8 +4209,8 @@ BuildMainGui() {
     App.Ui["TgmFileBtn"].OnEvent("Click", TgmSelectFile)
     App.Ui["TgmReviewBtn"] := g.Add("Button", XC(210) YC(70) " w140 h28" BtnBg(), "Review results...")
     App.Ui["TgmReviewBtn"].OnEvent("Click", TgmReviewResults)
-    App.Ui["TgmPath"] := g.Add("Edit", XC(360) YC(73) " w" (inW - 370) " h22 ReadOnly c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
-    App.Ui["TgmBrief"] := g.Add("Edit", XC(10) YC(112) " w" inW " h" (lvH - 122) " ReadOnly Multi -Wrap c" App.Theme["Text"] " +Background" App.Theme["Background"]
+    App.Ui["TgmPath"] := g.Add("Edit", XC(360) YC(73) " w" (inW - 370) " h22 ReadOnly " EditColors(), "")
+    App.Ui["TgmBrief"] := g.Add("Edit", XC(10) YC(112) " w" inW " h" (lvH - 122) " ReadOnly Multi -Wrap " EditColors("Background")
         , "No TGMacro file imported yet.`n`n1. Select a TGMacro project file (.tgmacroproj / .tgm)`n2. The briefing shows what the file contains`n3. The results window lists every macro - uncheck what to skip, then Proceed imports into the CURRENT profile")
     tabs.UseTab()
     App.CurTab := "Top"
@@ -4074,7 +4218,7 @@ BuildMainGui() {
     ; ---- bottom status strip (UI 2) ----
     statusY := contentY + tabH + 6
     statusW := contentX + contentW - marginX
-    App.Ui["Status"] := g.Add("Text", "x" marginX " y" statusY " w" statusW " h24 " TransOpt() " c" App.Theme["Text"], "")
+    App.Ui["Status"] := g.Add("Text", "x" marginX " y" statusY " w" statusW " h24 " TransOpt() TextColorOpt(), "")
 
     ; ---- window events + hidden Default button for Enter (UI 4) ----
     g.OnEvent("Close", HideGui)
@@ -4926,7 +5070,7 @@ OpenEditor(mode := "Add", id := "", prefill := 0) {
     ;   cross-contaminate their Mode/OrigId (review finding 4).
 
     ed := Gui("-MaximizeBox +OwnDialogs", App.Name " - Binding Editor")
-    ed.BackColor := App.Theme["Background"]
+    SetWinBg(ed)
     SetUIThemeFont(ed, "s10 c" App.Theme["Text"])
 
     ed.Add("Text", "x16 y18 w66 h22", "Type:")
@@ -4937,7 +5081,7 @@ OpenEditor(mode := "Add", id := "", prefill := 0) {
     trigDDL := ed.Add("DDL", "x86 y60 w200 vTrig Choose1" FaceBg(), ["Hotkey", "Hotstring", "Pixel"])
     trigDDL.OnEvent("Change", EditorTrigChange)
     ed.Add("Text", "x16 y110 w66 h22 vKeyLb2", "Keybind:")
-    keyEdit := ed.Add("Edit", "x86 y104 w200 h22 vKeyEdit c" App.Theme["Text"] " +Background" App.Theme["Control"], st["Key"])
+    keyEdit := ed.Add("Edit", "x86 y104 w200 h22 vKeyEdit " EditColors(), st["Key"])
     keyEdit.OnEvent("Change", EditorKeyEditChange)
 
     ; interception type (Hotkey triggers only): ~ / $ / * prefixes.
@@ -4980,22 +5124,22 @@ OpenEditor(mode := "Add", id := "", prefill := 0) {
     ;   so the type switch trades visibility instead of mutating
     ;   geometry (user report: the build-time height/position never
     ;   followed the type switch).
-    ed.Add("Edit", "x86 y372 w320 h80 Multi vActionM c" App.Theme["Text"] " +Background" App.Theme["Control"], st["Action"])
-    ed.Add("Edit", "x86 y372 w320 h22 vActionS c" App.Theme["Text"] " +Background" App.Theme["Control"], st["Action"])
+    ed.Add("Edit", "x86 y372 w320 h80 Multi vActionM " EditColors(), st["Action"])
+    ed.Add("Edit", "x86 y372 w320 h22 vActionS " EditColors(), st["Action"])
     ed["ActionM"].Visible := isCmd
     ed["ActionS"].Visible := !isCmd
 
     ed.Add("Text", "x16 y456 w400 h22 vScopeLbl", "Window scope (optional) - e.g. ahk_exe chrome.exe")
-    ed.Add("Edit", "x86 y482 w320 h22 vScopeEdit c" App.Theme["Text"] " +Background" App.Theme["Control"], st["Scope"])
+    ed.Add("Edit", "x86 y482 w320 h22 vScopeEdit " EditColors(), st["Scope"])
 
     ; Pixel trigger fields (visible when Trigger = Pixel) - they trade
     ; places with the Keybind/Intercept rows
     ed.Add("Text", "x16 y110 w60 h22 vPXT", "Pixel X:")
-    ed.Add("Edit", "x86 y104 w60 h22 vPX c" App.Theme["Text"] " +Background" App.Theme["Control"], 0)
+    ed.Add("Edit", "x86 y104 w60 h22 vPX " EditColors(), 0)
     ed.Add("Text", "x156 y110 w20 h22 vPYT", "Y:")
-    ed.Add("Edit", "x182 y104 w60 h22 vPY c" App.Theme["Text"] " +Background" App.Theme["Control"], 0)
+    ed.Add("Edit", "x182 y104 w60 h22 vPY " EditColors(), 0)
     ed.Add("Text", "x250 y110 w44 h22 vPCT", "Color:")
-    ed.Add("Edit", "x298 y104 w70 h22 vPC c" App.Theme["Text"] " +Background" App.Theme["Control"], "FFFFFF")
+    ed.Add("Edit", "x298 y104 w70 h22 vPC " EditColors(), "FFFFFF")
     ed.Add("Text", "x16 y156 w60 h22 vPA", "Action:")
     ed.Add("DDL", "x86 y152 w80 vPM Choose1" FaceBg(), ["changes to", "changes from"])
 
@@ -5574,12 +5718,12 @@ OpenMacroEditor(mode, name) {
         name := ""
     }
     med := Gui("-MaximizeBox +OwnDialogs", App.Name " - Macro")
-    med.BackColor := App.Theme["Background"]
+    SetWinBg(med)
     SetUIThemeFont(med, "s10 c" App.Theme["Text"])
     med.Add("Text", "x16 y18 w66 h22", "Name:")
-    med.Add("Edit", "x86 y16 w220 h22 vMName c" App.Theme["Text"] " +Background" App.Theme["Control"], name)
+    med.Add("Edit", "x86 y16 w220 h22 vMName " EditColors(), name)
     med.Add("Text", "x16 y54 w340 h22", "Sequence (Send syntax, e.g. {Enter}hello{Enter}):")
-    med.Add("Edit", "x16 y78 w330 h150 Multi vMSeq c" App.Theme["Text"] " +Background" App.Theme["Control"], seq)
+    med.Add("Edit", "x16 y78 w330 h150 Multi vMSeq " EditColors(), seq)
     saveBtn := med.Add("Button", "x86 y248 w90 h28" BtnBg(), "Save")
     saveBtn.OnEvent("Click", MacroSave.Bind(mode, name))
     cancelBtn := med.Add("Button", "x196 y248 w90 h28" BtnBg(), "Cancel")
@@ -6157,22 +6301,22 @@ OpenMacroBuilder(name, seq) {
 BuildBuilderWindow() {
     bd := Gui("-MaximizeBox +OwnDialogs", App.Name " - Macro Builder")
     App.BuilderGui := bd
-    bd.BackColor := App.Theme["Background"]
+    SetWinBg(bd)
     ThemedFont(bd, "s10 c" App.Theme["Text"])
     bd.Add("Text", "x16 y22 w50 h22", "Name:")
-    bd.Add("Edit", "x70 y20 w200 h22 vBName c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    bd.Add("Edit", "x70 y20 w200 h22 vBName " EditColors(), "")
     bd.Add("Text", "x286 y22 w60 h22", "Trigger:")
     bd.Add("DDL", "x352 y20 w170 vBTrig Choose1" FaceBg(), ["On key press", "On key release", "Repeat while held", "Pixel watch"])
     bd.Add("Text", "x16 y72 w60 h22", "Buf ms:")
-    bd.Add("Edit", "x80 y70 w60 h22 vBBuf c" App.Theme["Text"] " +Background" App.Theme["Control"], 0)
+    bd.Add("Edit", "x80 y70 w60 h22 vBBuf " EditColors(), 0)
     bd.Add("Text", "x150 y72 w60 h22", "Delay ms:")
-    bd.Add("Edit", "x214 y70 w60 h22 vBDelay c" App.Theme["Text"] " +Background" App.Theme["Control"], 0)
+    bd.Add("Edit", "x214 y70 w60 h22 vBDelay " EditColors(), 0)
     bd.Add("Text", "x16 y116 w60 h22", "Pixel X:")
-    bd.Add("Edit", "x80 y114 w60 h22 vBPX c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    bd.Add("Edit", "x80 y114 w60 h22 vBPX " EditColors(), "")
     bd.Add("Text", "x146 y116 w20 h22", "Y:")
-    bd.Add("Edit", "x170 y114 w60 h22 vBPY c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    bd.Add("Edit", "x170 y114 w60 h22 vBPY " EditColors(), "")
     bd.Add("Text", "x236 y116 w46 h22", "Color:")
-    bd.Add("Edit", "x284 y114 w70 h22 vBPColor c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    bd.Add("Edit", "x284 y114 w70 h22 vBPColor " EditColors(), "")
     bd.Add("DDL", "x360 y114 w130 vBPMode Choose1" FaceBg(), ["turns to", "turns from"])
     ; Test run lives on the header row now (right side margin, wider
     ; than the old bottom-row button, which is Clone)
@@ -6187,7 +6331,7 @@ BuildBuilderWindow() {
     lvb.ModifyCol(4, 788 - 44 - 120 - 300 - 8)
     lvb.OnEvent("DoubleClick", BuilderRowDouble)
     ; empty-state hint, centered over the action list (16+(788-220)/2, 164+278/2-11)
-    bd.Add("Text", "x" (16 + (788 - 220) // 2) " y" (164 + (278 // 2) - 11) " w220 h22 vEmptyBld c" App.Theme["Hint"] " " TransOpt() " Center"
+    bd.Add("Text", "x" (16 + (788 - 220) // 2) " y" (164 + (278 // 2) - 11) " w220 h22 vEmptyBld" TextColorOpt("Hint") " " TransOpt() " Center"
         , "No actions yet - press Add action...")
     bd["EmptyBld"].Visible := false
     addBtn := bd.Add("Button", "x16 y502 w110 h28 vBAdd" BtnBg(), "Add action...")
@@ -6507,7 +6651,7 @@ OpenActionDialog(rowIndex) {
 BuildActionDialog() {
     g := Gui("-MaximizeBox +OwnDialogs", App.Name " - Macro Action")
     App.ActionDlgGui := g
-    g.BackColor := App.Theme["Background"]
+    SetWinBg(g)
     ThemedFont(g, "s10 c" App.Theme["Text"])
     g.Add("Text", "x16 y22 w50 h22", "Type:")
     types := ["Key press", "Key down", "Key up", "Wait", "Run command", "Mouse move", "Sequence", "Loop start", "Loop end"]
@@ -6520,37 +6664,37 @@ BuildActionDialog() {
     
     ; Key Press / Key Down / Key Up
     g.Add("Text", "x16 y64 w40 h22 vLKey", "Key:")
-    g.Add("Edit", "x90 y58 w195 h22 vAKey c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    g.Add("Edit", "x90 y58 w195 h22 vAKey " EditColors(), "")
     g.Add("Text", "x300 y64 w62 h22 vLHold", "Hold ms:")
-    g.Add("Edit", "x370 y58 w80 h22 vAHoldMs c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    g.Add("Edit", "x370 y58 w80 h22 vAHoldMs " EditColors(), "")
     
     ; Wait
     g.Add("Text", "x16 y64 w110 h22 vLWait", "Duration (ms):")
-    g.Add("Edit", "x185 y58 w100 h22 vAWait c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    g.Add("Edit", "x185 y58 w100 h22 vAWait " EditColors(), "")
     
     ; Command
     g.Add("Text", "x16 y64 w80 h22 vLCmd", "Command:")
-    g.Add("Edit", "x90 y58 w360 h22 vACmd c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    g.Add("Edit", "x90 y58 w360 h22 vACmd " EditColors(), "")
     g.Add("CheckBox", "x90 y104 w240 h22 vARunWait" BtnBg(), "Wait until return before proceeding")
     
     ; Mouse move
     g.Add("Text", "x16 y64 w20 h22 vLMX", "X:")
-    g.Add("Edit", "x90 y58 w60 h22 vAMX c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    g.Add("Edit", "x90 y58 w60 h22 vAMX " EditColors(), "")
     g.Add("Text", "x166 y64 w20 h22 vLMY", "Y:")
-    g.Add("Edit", "x240 y58 w60 h22 vAMY c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    g.Add("Edit", "x240 y58 w60 h22 vAMY " EditColors(), "")
     g.Add("CheckBox", "x310 y60 w90 h22 vARel" BtnBg(), "Relative")
     g.Add("Text", "x16 y104 w40 h22 vLAHold", "Hold:")
-    g.Add("Edit", "x90 y98 w110 h22 vAHold c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    g.Add("Edit", "x90 y98 w110 h22 vAHold " EditColors(), "")
     
     ; Sequence
     g.Add("Text", "x16 y64 w70 h22 vLSeq", "Sequence:")
-    g.Add("Edit", "x90 y58 w360 h22 vASeq c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    g.Add("Edit", "x90 y58 w360 h22 vASeq " EditColors(), "")
     
     ; Loops
     g.Add("Text", "x16 y64 w50 h22 vLLoopName", "Name:")
-    g.Add("Edit", "x90 y58 w140 h22 vALoopName c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    g.Add("Edit", "x90 y58 w140 h22 vALoopName " EditColors(), "")
     g.Add("Text", "x240 y64 w50 h22 vLLoopCount", "Count:")
-    g.Add("Edit", "x300 y58 w70 h22 vALoopCount c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    g.Add("Edit", "x300 y58 w70 h22 vALoopCount " EditColors(), "")
     
     ; * per-token Send mode (advanced, key actions)
     g.Add("Text", "x16 y104 w40 h22 vLSm", "Mode:")
@@ -6558,7 +6702,7 @@ BuildActionDialog() {
 
     ; * AHK Send (advanced)
     g.Add("Text", "x16 y64 w70 h22 vLAS", "AHK Send:")
-    g.Add("Edit", "x90 y58 w360 h22 vAS c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    g.Add("Edit", "x90 y58 w360 h22 vAS " EditColors(), "")
     
     saveBtn := g.Add("Button", "x335 y158 w90 h28" BtnBg(), "Save")
     saveBtn.OnEvent("Click", ActionDialogSave)
@@ -7084,14 +7228,14 @@ ProfileSave(*) {
 ; "New profile...": three creation modes (user request).
 ProfileNewDialog(*) {
     pd := Gui("-MaximizeBox +OwnDialogs", App.Name " - New Profile")
-    pd.BackColor := App.Theme["Background"]
+    SetWinBg(pd)
     ThemedFont(pd, "s10 c" App.Theme["Text"])
     pd.Add("Text", "x16 y14 w340 h20", "How should the new profile be created?")
     modeDDL := pd.Add("DDL", "x16 y40 w340 vMode Choose1" FaceBg()
         , ["Create from current settings", "Clone an existing profile", "Create new empty profile"])
     modeDDL.OnEvent("Change", NewDlgModeChange)
     pd.Add("Text", "x16 y78 w340 h20", "New profile name:")
-    pd.Add("Edit", "x16 y102 w340 h22 vNName c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    pd.Add("Edit", "x16 y102 w340 h22 vNName " EditColors(), "")
     cloneDDL := pd.Add("DDL", "x16 y138 w340 vClone" FaceBg(), [])
     pd.Add("Text", "x16 y172 w340 h20 vCloneLbl", "(select the profile to copy)")
     cloneDDL.Visible := false
@@ -7502,7 +7646,7 @@ SaveSelectedTo(*) {
     ; profile picker: every existing profile + "New empty profile..."
     ; (replaces the old free-typed InputBox - user request, round 115)
     sd := Gui("-MaximizeBox +OwnDialogs", App.Name " - Save To")
-    sd.BackColor := App.Theme["Background"]
+    SetWinBg(sd)
     ThemedFont(sd, "s10 c" App.Theme["Text"])
     sd.Add("Text", "x16 y16 w340 h22", "Save " (names.Length + ids.Length) " selected item(s) to profile:")
     sd.Add("DDL", "x16 y44 w340 vPProf Choose1" FaceBg(), SaveToChoices())

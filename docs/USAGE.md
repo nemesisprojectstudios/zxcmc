@@ -290,6 +290,15 @@ The five Settings rows assign **global** hotkeys to basic UI functions:
 Suspend/unsuspend triggers, hide/show the main window, start/stop macro
 recording, open the **profile switcher popup** and Exit.
 
+> **Linux (compiled executable):** the first launch of every freshly
+> compiled binary needs one polkit authorization (grants are keyed to the
+> executable identity). Launch it once from a terminal and enter the
+> password at the CLI prompt, or run a polkit authentication agent in
+> your session so the graphical dialog can appear. With neither, global
+> hotkey registration is skipped (with an `error.log` note) instead of
+> freezing on an invisible prompt. Verify stored grants with
+> `keysharp-input permissions list`.
+>
 > **Linux:** global hotkeys require the separate `keysharp-input` system
 > component. ZxCMC detects its absence and keeps global hotkeys (UI
 > keybinds included) switched off instead of freezing - install

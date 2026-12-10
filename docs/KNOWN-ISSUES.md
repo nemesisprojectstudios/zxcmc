@@ -375,3 +375,66 @@ exception, not a deadlock, now that the component is installed.
 
 With these in place the next failure report will name its own cause instead
 of presenting an empty log.
+## Fixed on `master` (v0.2.5-beta follow-up)
+
+User found the v0.2.4 freeze trigger and reported the Settings tab still
+mangled on the compiled Linux executable.
+
+| # | Title (fixed) | Fix, in brief |
+|---|---|---|
+| [22](#22-compiled-linux-executable-froze-on-an-invisible-polkit-prompt) | Compiled Linux executable froze on an invisible polkit prompt | `LinuxHotkeysBlocked()` now also checks for a stored input grant, a running graphical polkit agent and a controlling terminal before registering; with none of the three it skips registration with instructions instead of blocking forever |
+| [23](#23-settings-tab-rendered-mangled-on-gtk-labels-invisible-edits-black) | Settings tab rendered mangled on GTK (labels invisible, edits black) | off-Windows no themed color options are passed at all - GTK ignores the window BackColor but honors Edit backgrounds, so the dark preset painted white text on the native white page and near-black edit boxes |
+
+### 22. Compiled Linux executable froze on an invisible polkit prompt
+
+**User finding:** launching the executable triggered the polkit permission
+request as intended, but no dialog ever appeared - so the request blocked
+forever and the UI froze. Launching from a terminal worked, because polkit
+then asks for the password right in the CLI (Keysharp registers the
+`pkttyagent` terminal fallback when a controlling terminal exists).
+
+**Why every new binary prompts again:** keysharp-input keys its permanent
+grants to the *executable identity*, and compiled executables are
+user-writable - per Keysharp's docs, "changed user-writable executables
+require renewed authorization". A freshly compiled release binary therefore
+needs one new polkit authorization; the `.cks` assembly (run by the
+installed, protected interpreter binary) keeps its grant and never prompts.
+
+**Fix:** `LinuxHotkeysBlocked()` now allows registration only when at least
+one of these holds (checked in order, all non-blocking):
+
+1. a stored input grant exists (`keysharp-input permissions list` mentions
+   `input-monitoring`/`input-control`) - no prompt will be needed;
+2. a graphical polkit authentication agent is running in the session
+   (`pgrep` for `polkit*agent` processes; the system `polkitd` daemon does
+   not count) - the dialog will actually appear;
+3. the process has a controlling terminal (stdin is a TTY) - the runtime's
+   `pkttyagent` fallback will take the password in the CLI.
+
+With none of the three, registration is skipped with a one-time `error.log`
+entry and tray tip explaining both fixes: start ZxCMC once from a terminal
+(the grant is then stored permanently for that executable), or run a polkit
+agent in the desktop session. The probe commands are `timeout`-bounded and
+best-effort - any failure counts as "no evidence" and skips registration,
+which is always the safe side (skipped hotkeys can be enabled by
+authorizing; a blocked UI cannot).
+
+### 23. Settings tab rendered mangled on GTK (labels invisible, edits black)
+
+**Reproduced in a GUI rig:** the window rendered with a WHITE page (the GTK
+backend ignores `Gui.BackColor`) while the dark theme preset was still
+applied to individual controls - which GTK *does* honor for Edit fields.
+Result: white label text on the white page (every label invisible), and
+near-black edit boxes (`#3A3A3A`) with light text. The user perceives this
+as "settings missing their buttons/edit fields, new settings missing their
+toggles and hotkey fields, the hotkey toggles in a separate column" - only
+the native GTK buttons (with their own text color) and the Clear buttons
+stayed visible.
+
+**Fix (same rule `BtnBg()`/`FaceBg()` already follow):** off-Windows no
+themed color options are passed at all. New `EditColors()`, `SetWinBg()` and
+`TextColorOpt()` helpers return the themed options on Windows and nothing on
+GTK; `SetUIThemeFont` strips the font color, `TransOpt()` no longer emits
+`+BackgroundTrans` (which made GTK Text labels vanish entirely), and
+`ApplyTheme()` is Windows-only. GTK then renders its native light controls
+with native text colors - always readable, no half-applied dark theme.
