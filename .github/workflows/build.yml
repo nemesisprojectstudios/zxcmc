@@ -122,7 +122,11 @@ jobs:
           # macOS: Keysharp ships .dmg/.pkg installers only, and the CLI
           # inside them has not been exercised by this project. Keep the
           # job informational until verified manually.
-          - os: macos-latest
+          # macos-15 pinned instead of macos-latest (= macos-26): the
+          # newest arm64 image has been under capacity constraints and
+          # queued jobs get platform-cancelled without ever starting
+          # (runner acquisition failure, zero steps).
+          - os: macos-15
             slug: macos
             asset: keysharp-0.0.0.19-osx-arm64.dmg
             ext: dmg
