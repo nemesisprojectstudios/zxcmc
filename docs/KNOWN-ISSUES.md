@@ -227,9 +227,67 @@ Three-part fix:
   tip + status line.
 
 Note: on a machine without `keysharp-input`, global hotkeys genuinely cannot
-fire; the warning dialog is Keysharp's by-design notice, and it is
-dismissible. Install `keysharp-input` (Keysharp's Linux setup script does)
-for working global hotkeys.
+fire. The v0.2.2 analysis blamed a modal warning dialog for the freeze; that
+turned out to be wrong - see #20 for the traced root cause and the real fix.
+
+## Fixed on `master` (v0.2.2-beta follow-up)
+
+User-reported again against the v0.2.2-beta Linux build (same freeze), with a
+full launch-flow trace and a release-binary comparison against v0.1.0-beta.
+
+| # | Title (fixed) | Fix, in brief |
+|---|---|---|
+| [20](#20-compiled-linux-executable-froze-root-cause-traced-and-fixed) | Compiled Linux executable froze (root cause traced and fixed) | `LinuxHotkeysBlocked()` probe skips global hotkey registration when the keysharp-input control socket is absent (the first `Hotkey()` call deadlocks the 0.0.0.19 Linux hook thread); startup-recovery window no longer crashes on unloaded theme/settings; startup errors now log `Extra` + `Stack` |
+
+### 20. Compiled Linux executable froze (root cause traced and fixed)
+
+**Symptom (v0.2.0-beta through v0.2.2-beta, unchanged):** the compiled Linux
+executable opened the UI, then froze; it refused `pkill`/SIGTERM, and only
+`kill -9` ended it. The `.cks` assembly run through the interpreter worked.
+The v0.1.0-beta executable (Keysharp 0.0.0.18) also worked - the regression
+arrived with the 0.0.0.19 runtime bump.
+
+**Trace findings (instrumented 0.0.0.19 build + release binary in a sandbox
+GUI rig):**
+
+- The v0.2.2 modal-dialog theory was wrong. `#ErrorStdOut` is irrelevant
+  here and deferring hotkey registration past the UI loop made no
+  difference, because the failure is **inside the first `Hotkey()` call
+  itself**: with the deferred timer armed, `RegisterDeferredHotkeys()` runs,
+  `RegisterAppHotkeys()` reaches `Hotkey("F1", ...)` and never returns.
+- On Linux, Keysharp 0.0.0.19 routes *every* global `Hotkey()`/`Hotstring()`
+  through the separate `keysharp-input` system component (there is no
+  non-hook hotkey path). When the component's control socket is absent
+  (it ships in neither the official runtime tarball nor the .deb), that
+  call **deadlocks the hook thread** (thread parked on a futex forever;
+  no warning, no exception). The UI thread keeps pumping initially, the
+  process looks alive, SIGTERM's graceful-exit enqueue lands on a scheduler
+  that never runs it - the exact reported freeze.
+- A second, independent defect surfaced in the same trace: if startup fails
+  *before* theme/settings loading (e.g. the runtime's regex engine failing
+  to deploy its native library), the `InitApp` recovery path itself crashed
+  (`BuildMainGui` reads `App.Theme["Text"]` and settings slots that were
+  never populated), leaving a silent zombie with no window.
+
+**Fixes:**
+
+- **`LinuxHotkeysBlocked()` probe** - before any global registration,
+  `RegisterAllHotkeys()`/`RegisterAppHotkeys()` check the keysharp-input
+  control socket (`$KEYSHARP_INPUT_SOCKET`, else
+  `/run/keysharp-input/keysharp-input.sock`; `FileExist` sees Unix
+  sockets). When it is missing, registration is skipped entirely -
+  functionally equivalent, since no global hotkey can work without the
+  component - with a one-time `error.log` entry and tray tip. The UI,
+  profile switcher, macro builder and every non-input feature keep
+  working. With the component installed, hotkeys register exactly as
+  before. Windows and macOS are unaffected (no probe there; the plain
+  AutoHotkey v2 mirror always reports available).
+- **Recovery hardening** - the `InitApp` failure path now reloads the theme
+  and settings before rebuilding the window, so the recovery UI actually
+  appears instead of dying on unset slots.
+- **Diagnostics** - startup failures log the error's `Extra` and `Stack`
+  alongside the message, which is what turned the opaque "Regular
+  expression compile error" style failures into diagnosable entries.
 
 ### 18. Settings tab fell apart on GTK (FIXED)
 

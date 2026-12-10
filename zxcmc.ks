@@ -200,15 +200,33 @@ InitApp() {
     } catch as Err {
         emsg := "Startup failed: " Err.Message
         try LogError(emsg)
+        ; ! Extra/Stack turn generic failures (e.g. Keysharp's "Regular
+        ;   expression compile error", whose real cause is the wrapped
+        ;   native/CLR exception) into diagnosable log entries.
+        try if (Err.Extra != "")
+            LogError("  extra: " Err.Extra)
+        try if (Err.Stack != "")
+            LogError("  at: " Err.Stack)
         App.Settings["GuiVisible"] := 1
         shown := false
         try {
+            ; * the failure may have struck before theme/settings/config
+            ;   loading finished (e.g. a regex-engine failure in the
+            ;   ValidKeys loop, which runs first) - BuildMainGui reads
+            ;   App.Theme["Text"] and App.Settings values directly and
+            ;   would throw "Item has no value" on the unset slots,
+            ;   killing the recovery window itself. Reload what is
+            ;   reloadable before building; both are safe re-runs.
+            try LoadTheme()
+            try LoadSettings()
             if !IsObject(App.MainGui)
                 BuildMainGui()
             App.MainGui.Show(InitialWinSize())
             shown := true
         } catch as Err2 {
-            try LogError("startup recovery Show failed: " Err2.Message)
+            try LogError("startup recovery Show failed: " Err2.Message "  extra: " Err2.Extra)
+            try if (Err2.Stack != "")
+                LogError("  at: " Err2.Stack)
         }
         if !shown {
             ; ! non-blocking fallback only: a MsgBox here would hang the
@@ -1602,6 +1620,43 @@ HkVariantName(key, icp) {
 #endif
 }
 
+; ! keysharp-input availability probe (Linux only). On Keysharp
+;   0.0.0.19+ EVERY global Hotkey()/Hotstring() on Linux routes through
+;   the separate keysharp-input system component - no non-hook path
+;   exists. When the component is missing (it ships in neither the
+;   official runtime tarball nor the .deb), the first Hotkey() call
+;   deadlocks the hook thread: the UI opens, then freezes permanently
+;   and even SIGTERM is swallowed (only kill -9 works) - the v0.2.0+
+;   compiled-executable freeze. And when the hook merely fails cleanly,
+;   the runtime pops a modal warning dialog at startup. Since NO global
+;   hotkey can work without the component, we probe its control socket
+;   before registering anything and skip global registration entirely
+;   (the UI, profile switcher buttons, macros via the builder and all
+;   non-input features keep working; see docs/KNOWN-ISSUES.md).
+;   The socket is checked at FileExist level only (existence, not
+;   liveness): FileExist returns truthy for Unix sockets ("N").
+;   Windows registers through the OS and needs no probe; macOS uses
+;   native event taps. Compile-time scoped so the plain AutoHotkey v2
+;   mirror (Windows-only) never sees the #if blocks.
+LinuxHotkeysBlocked() {
+#if LINUX
+    static notified := false
+    sock := EnvGet("KEYSHARP_INPUT_SOCKET")
+    if (sock != "" && FileExist(sock))
+        return false
+    if FileExist("/run/keysharp-input/keysharp-input.sock")
+        return false
+    if !notified {
+        notified := true
+        LogError("keysharp-input not found (no control socket) - global hotkeys/hotstrings disabled; every Linux Hotkey() call needs that system component")
+        try TrayTip("keysharp-input not found - global hotkeys are disabled. Install the keysharp-input system component (see error.log).", App.Name, "Icon!")
+    }
+    return true
+#else
+    return false
+#endif
+}
+
 ; --- Hotkey variant DISPATCHER architecture (runtime round 3) ---
 ; * One hotkey VARIANT per unique Key+Scope carries ONE dispatcher
 ; callback that is installed a single time and NEVER swapped. At
@@ -1887,6 +1942,8 @@ UnregisterAllHotkeys() {
 RegisterAllHotkeys() {
     if (App.Suspended)
         return   ; * suspended: triggers stay down; UnsuspendTriggers() re-registers
+    if LinuxHotkeysBlocked()
+        return   ; ! no keysharp-input: global registration would deadlock/warn (see probe above)
     App.ActiveHotkeys.Clear()
     App.Hotstrings.Clear()
     for id, b in ActiveProfileMap() {
@@ -2156,6 +2213,8 @@ BindKey(id, *) {
 ; Registered ONCE at startup, never inside UnregisterAllHotkeys
 ; (that function only manages App.ActiveHotkeys binding callbacks).
 RegisterAppHotkeys() {
+    if LinuxHotkeysBlocked()
+        return
     HotIf()
     try Hotkey(HkName("F1"), ToggleGui)
     catch as Err {

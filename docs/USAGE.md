@@ -290,6 +290,12 @@ The five Settings rows assign **global** hotkeys to basic UI functions:
 Suspend/unsuspend triggers, hide/show the main window, start/stop macro
 recording, open the **profile switcher popup** and Exit.
 
+> **Linux:** global hotkeys require the separate `keysharp-input` system
+> component. ZxCMC detects its absence and keeps global hotkeys (UI
+> keybinds included) switched off instead of freezing - install
+> `keysharp-input` and restart the client to use them
+> (see docs/KNOWN-ISSUES.md #20).
+
 - The hotkey is validated when you type it; invalid names are not applied.
 - **Conflict rule:** if the hotkey is already used by a profile binding (same
   key, global scope), a warning lists the affected profiles. Confirming the
