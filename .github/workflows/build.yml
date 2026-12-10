@@ -42,7 +42,9 @@ jobs:
         shell: bash
         run: |
           cd keysharp
-          unzip -q keysharp-0.0.0.18-win-x64.zip
+          # pwsh Expand-Archive instead of unzip: not every windows
+          # runner image ships an unzip binary in the Git Bash PATH
+          pwsh -NoProfile -Command "Expand-Archive -Path 'keysharp-0.0.0.18-win-x64.zip' -DestinationPath ."
 
       - name: Validate and compile assemblies
         shell: bash
@@ -146,7 +148,7 @@ jobs:
         run: |
           cd keysharp
           case "${{ matrix.ext }}" in
-            zip) unzip -q "${{ matrix.asset }}" ;;
+            zip) pwsh -NoProfile -Command "Expand-Archive -Path '${{ matrix.asset }}' -DestinationPath ." ;;
             tar) tar xzf "${{ matrix.asset }}" ;;
             dmg) hdiutil attach "${{ matrix.asset }}" -nobrowse -mountpoint /Volumes/ks
                  mkdir -p unpacked
