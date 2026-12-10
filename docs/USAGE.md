@@ -276,12 +276,37 @@ with it:
 | Start as suspended | global | Begin suspended |
 | Autosave | global | Save automatically on exit/changes |
 | Advanced mode | global | Reveals the per-profile default Send mode, the per-remap/per-action Send modes, and the builder **AHK Send** action |
+| UI keybind sound effects | global | A distinct `SoundBeep` for each UI-function keybind (see below) |
+| Keybind: Suspend / unsuspend … Exit ZxCMC (5 rows) | global | Optional global hotkeys for basic UI functions - type a hotkey (e.g. `^!s`) into the field; it applies live. Empty = off |
+
+### UI function keybinds
+
+The five Settings rows assign **global** hotkeys to basic UI functions:
+Suspend/unsuspend triggers, hide/show the main window, start/stop macro
+recording, open the **profile switcher popup** and Exit.
+
+- The hotkey is validated when you type it; invalid names are not applied.
+- **Conflict rule:** if the hotkey is already used by a profile binding (same
+  key, global scope), a warning lists the affected profiles. Confirming the
+  dialog **disables those bindings in every profile** - the UI function takes
+  precedence, even over bindings that were enabled. Clearing the UI keybind
+  does not re-enable them (use Undo, Ctrl+Z, if you change your mind
+  immediately after).
+- The **profile switcher** keybind opens a small always-on-top window with
+  one button per profile - click to hotswap, `Esc` closes it.
+- With **UI keybind sound effects** enabled every function beeps
+  (`SoundBeep`) with its own pitch; hide and show beep differently (low =
+  hiding, high = showing) so you can tell which half fired without looking
+  at the screen.
+- Exit via the keybind goes through the same unsaved-changes protection as
+  the tray Exit.
 
 ## Keyboard shortcuts
 
 | Key | Scope | Effect |
 |---|---|---|
 | **F1** | Global | Hide/show the main window |
+| **UI keybinds** | Global | Optional user-defined hotkeys for Suspend, hide/show, record, profile switcher and Exit (Settings tab; see [UI function keybinds](#ui-function-keybinds)) |
 | **Esc** | Main window (active) | Hide the window |
 | **Delete** | A list row selected | Delete the selected rows |
 | **Ctrl+Z** | Main window (active) | Undo (10 levels) |

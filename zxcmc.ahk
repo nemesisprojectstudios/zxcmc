@@ -105,6 +105,7 @@ class App {
     static TgmResGui := 0           ; TGM results window
     static TgmResLV := 0
     static TgmResDetail := 0
+    static ProfilePop := 0          ; the profile-switcher popup Gui (UI-keybind feature)
     ; // ExitConfirmed removed - written in ExitFunc but never read
     static CTab := 1
     static MainGui := 0
@@ -160,7 +161,38 @@ class Consts {
 ; =============================================================
 ; 5. InitApp - startup sequence (design section 12)
 ; =============================================================
+
+; * Startup failure guard. Everything init does runs inside this
+;   guard: failures are logged, the window is force-shown so the user
+;   can see the client and save their config, and if even that fails
+;   a MsgBox reports the error - a visible failure beats an invisible
+;   one. (The Keysharp mirror needs this most: the .ks startup path is
+;   dispatched through the GUI event loop, where an exception used to
+;   be swallowed and left a hidden "frozen" process. Kept here for
+;   mechanical-mirror parity.)
 InitApp() {
+    try {
+        InitAppInner()
+        return
+    } catch as Err {
+        emsg := "Startup failed: " Err.Message
+        try LogError(emsg)
+        App.Settings["GuiVisible"] := 1
+        shown := false
+        try {
+            if !IsObject(App.MainGui)
+                BuildMainGui()
+            App.MainGui.Show(InitialWinSize())
+            shown := true
+        } catch as Err2 {
+            try LogError("startup recovery Show failed: " Err2.Message)
+        }
+        if !shown
+            try MsgBox(emsg "`n`nDetails were written to the error log.", App.Name, "Icon!")
+    }
+}
+
+InitAppInner() {
     ; --- paths (JoinPath, design D-04) ---
     App.ConfigFile := JoinPath(A_ScriptDir, "keybinds.cfg")
     App.ThemeFile := JoinPath(A_ScriptDir, "theme.cfg")
@@ -191,14 +223,21 @@ InitApp() {
     LoadTheme()
     LoadSettings()
     isSilent := false
+    showArg := false
     for , arg in A_Args {
         if (arg = "--silent") {
             isSilent := true
-            break
+        } else if (arg = "--show") {
+            showArg := true   ; explicit visibility request wins over --silent
         }
     }
-    if (isSilent)
+    if (isSilent && !showArg)
         App.Settings["GuiVisible"] := 0
+    ; * Mirror parity with the .ks Linux rule (off-Windows the UI now
+    ;   always shows unless --silent/--show decides). Windows already
+    ;   behaves this way via the persisted flag - the check is inert.
+    if (!IsWindowsOS() && !isSilent)
+        App.Settings["GuiVisible"] := 1
 
     ; --- config, GUI, theme, icons, tooltips ---
     report := []
@@ -232,7 +271,14 @@ InitApp() {
     InstallTips()
 
     ; --- tray, app hotkeys, exit hook ---
-    BuildTrayMenu()
+    ; ! Tray creation is wrapped (mirror of the .ks guard: a tray
+    ;   failure must never abort startup after the window was built).
+    try BuildTrayMenu()
+    catch as Err {
+        LogError("tray menu failed: " Err.Message)
+        App.Settings["GuiVisible"] := 1
+        try App.MainGui.Show(InitialWinSize())
+    }
     RegisterAppHotkeys()
     OnExit(ExitFunc, 1)
 }
@@ -569,6 +615,12 @@ LoadSettings() {
     s["StartSuspended"] := 0
     s["Autosave"] := 0
     s["AdvancedMode"] := 0
+    s["UiKeySuspend"] := ""
+    s["UiKeyHideShow"] := ""
+    s["UiKeyRecord"] := ""
+    s["UiKeyProfiles"] := ""
+    s["UiKeyExit"] := ""
+    s["UiSounds"] := 0
     s["SendMode"] := "Unspecified"   ; per-profile (Advanced mode only)
     s["DoStartup"] := FileExist(App.StartupLnk) ? 1 : 0   ; seeded, never persisted
     EnsureIniUtf16(App.IniFile)
@@ -583,6 +635,12 @@ LoadSettings() {
         s["StartSuspended"] := ReadIniInt("StartSuspended", 0, 0, 1)
         s["Autosave"] := ReadIniInt("Autosave", 0, 0, 1)
         s["AdvancedMode"] := ReadIniInt("AdvancedMode", 0, 0, 1)
+        s["UiKeySuspend"] := ReadIniStr("UiKeySuspend", "")
+        s["UiKeyHideShow"] := ReadIniStr("UiKeyHideShow", "")
+        s["UiKeyRecord"] := ReadIniStr("UiKeyRecord", "")
+        s["UiKeyProfiles"] := ReadIniStr("UiKeyProfiles", "")
+        s["UiKeyExit"] := ReadIniStr("UiKeyExit", "")
+        s["UiSounds"] := ReadIniInt("UiSounds", 0, 0, 1)
     }
     ; ShellCmd is now a shell Id; "cmd" and "powershell" from older
     ; versions remain valid Ids. Reconcile against the detected list
@@ -615,6 +673,12 @@ SaveSettings() {
         IniWrite(App.Settings["StartSuspended"], App.IniFile, "SETTINGS", "StartSuspended")
         IniWrite(App.Settings["Autosave"], App.IniFile, "SETTINGS", "Autosave")
         IniWrite(App.Settings["AdvancedMode"], App.IniFile, "SETTINGS", "AdvancedMode")
+        IniWrite(App.Settings["UiKeySuspend"], App.IniFile, "SETTINGS", "UiKeySuspend")
+        IniWrite(App.Settings["UiKeyHideShow"], App.IniFile, "SETTINGS", "UiKeyHideShow")
+        IniWrite(App.Settings["UiKeyRecord"], App.IniFile, "SETTINGS", "UiKeyRecord")
+        IniWrite(App.Settings["UiKeyProfiles"], App.IniFile, "SETTINGS", "UiKeyProfiles")
+        IniWrite(App.Settings["UiKeyExit"], App.IniFile, "SETTINGS", "UiKeyExit")
+        IniWrite(App.Settings["UiSounds"], App.IniFile, "SETTINGS", "UiSounds")
     } catch as Err {
         LogError("settings write failed: " Err.Message)
     }
@@ -1957,6 +2021,7 @@ RegisterAppHotkeys() {
     catch as Err {
         LogError("F1 hotkey: " Err.Message)
     }
+    RegisterUiKeybinds()
     HotIfWinActive(App.Title)
     try Hotkey(HkName("Del"), LvDelete)
     catch as Err {
@@ -1967,6 +2032,270 @@ RegisterAppHotkeys() {
         LogError("^z hotkey: " Err.Message)
     }
     HotIf()
+}
+
+; =============================================================
+; 7d. UI-function keybinds + capability gate (userbase requests)
+;
+; - Settings tab can assign GLOBAL hotkeys to basic UI functions:
+;   Suspend/unsuspend, hide/show UI, record macro, profile switcher
+;   popup and Exit. On apply, conflicts against existing profile
+;   bindings are resolved explicitly: a warning lists the affected
+;   profiles and on confirmation the UI bind WINS - conflicting
+;   bindings are disabled (even enabled ones) in EVERY profile.
+; - Optional per-function SoundBeep feedback (UiSounds toggle): every
+;   function has its own pitch, and hide/show beep DIFFERENTLY even
+;   though they share one keybind (the sound tells you which half
+;   fired without looking at the screen).
+; - No input-capability layer here (Windows needs none); the .ks keeps
+;   none either - Keysharp v0.0.0.19 does not wire RequestCapabilities()
+;   for scripts and merely referencing the name triggers a blocking
+;   startup warning dialog (see the .ks header capability note).
+; =============================================================
+
+; The five bindable UI functions: [settingsKey, caption]. Single
+; source for the Settings rows, the dispatcher and the docs.
+UiKeyFuncs() {
+    return [
+        ["UiKeySuspend", "Suspend / unsuspend triggers"],
+        ["UiKeyHideShow", "Hide / show the main window"],
+        ["UiKeyRecord", "Start / stop macro recording"],
+        ["UiKeyProfiles", "Open the profile switcher"],
+        ["UiKeyExit", "Exit ZxCMC"]
+    ]
+}
+
+UiKeyCaption(setting) {
+    for , def in UiKeyFuncs() {
+        if (def[1] = setting)
+            return "Keybind: " def[2]
+    }
+    return setting
+}
+
+; One Settings row: caption + hotkey Edit (applies live on change)
+; + Clear button. Called from BuildMainGui (Settings tab).
+UiKeySettingsRow(g, setting, row) {
+    g.Add("Text", XC(10) YC(row) " w330 h24 " TransOpt() "", UiKeyCaption(setting))
+    App.Ui[setting] := g.Add("Edit", XC(350) YC(row) " w110 h22 c" App.Theme["Text"] " +Background" App.Theme["Control"], App.Settings[setting])
+    App.Ui[setting].OnEvent("Change", OnUiKeyChanged)
+    App.Ui[setting "Clr"] := g.Add("Button", XC(468) YC(row - 2) " w60 h28" BtnBg(), "Clear")
+    App.Ui[setting "Clr"].OnEvent("Click", OnUiKeyClear)
+}
+
+; Register every configured UI-function hotkey (global scope).
+; Called from RegisterAppHotkeys() so the binds survive every
+; re-registration pass (startup, profile switch, undo, load).
+RegisterUiKeybinds() {
+    for , def in UiKeyFuncs() {
+        key := Trim(App.Settings[def[1]])
+        if (key = "")
+            continue
+        try Hotkey(HkName(key), UiKeyDispatch)
+        catch as Err {
+            LogError("UI keybind '" key "': " Err.Message)
+            SetStatus("UI keybind '" key "' is not a valid hotkey")
+        }
+    }
+}
+
+; One shared dispatcher: match A_ThisHotkey against the configured
+; names (per-key closures over loop variables are a classic trap -
+; the explicit table walk is boring and correct).
+UiKeyDispatch(*) {
+    hk := A_ThisHotkey
+    for , def in UiKeyFuncs() {
+        key := Trim(App.Settings[def[1]])
+        if (key != "" && (hk = key || hk = HkName(key))) {
+            UiKeyRun(def[1])
+            return
+        }
+    }
+}
+
+; Execute one UI function: sound first, then the action.
+UiKeyRun(setting) {
+    switch setting {
+        case "UiKeySuspend":
+            UiSound(700, 110)
+            ToggleSuspendBtn()
+        case "UiKeyHideShow":
+            ; ! hide and show beep differently ON PURPOSE (same keybind,
+            ;   two sounds - low = hiding, high = showing).
+            if (App.Settings["GuiVisible"]) {
+                UiSound(400, 150)
+                HideGui()
+            } else {
+                UiSound(1000, 150)
+                ToggleGui()
+            }
+        case "UiKeyRecord":
+            UiSound(1200, 90)
+            RecordMacroFlow()
+        case "UiKeyProfiles":
+            UiSound(820, 110)
+            ShowProfilePopup()
+        case "UiKeyExit":
+            UiSound(300, 280)
+            DoExit()
+    }
+}
+
+; One gated beep helper; every call is swallowed so a beep can never
+; take the dispatcher down.
+UiSound(freq, dur) {
+    if (!App.Settings["UiSounds"])
+        return
+    try SoundBeep(freq, dur)
+}
+
+; Settings row: UI keybind sound effects toggle (row-7 pattern).
+ToggleUiSounds(*) {
+    App.Settings["UiSounds"] := App.Settings["UiSounds"] ? 0 : 1
+    if App.Ui.Has("UiSoundsBtn")
+        App.Ui["UiSoundsBtn"].Text := App.Settings["UiSounds"] ? "Disable" : "Enable"
+    SaveSettings()
+    SetStatus(App.Settings["UiSounds"] ? "UI keybind sounds: on" : "UI keybind sounds: off")
+}
+
+; Settings keybind Edit changed: normalize, conflict-check, apply.
+OnUiKeyChanged(ctrl, *) {
+    for , def in UiKeyFuncs() {
+        if (App.Ui.Has(def[1]) && App.Ui[def[1]] = ctrl) {
+            ApplyUiKey(def[1])
+            return
+        }
+    }
+}
+
+OnUiKeyClear(btn, *) {
+    for , def in UiKeyFuncs() {
+        if (App.Ui.Has(def[1] "Clr") && App.Ui[def[1] "Clr"] = btn) {
+            try App.Ui[def[1]].Text := ""
+            ApplyUiKey(def[1])
+            return
+        }
+    }
+}
+
+ApplyUiKey(setting) {
+    if !App.Ui.Has(setting)
+        return
+    raw := Trim(App.Ui[setting].Text)
+    if (raw = "") {
+        App.Settings[setting] := ""
+        SaveSettings()
+        RegisterAppHotkeys()   ; re-registers the remaining UI binds
+        SetStatus("UI keybind cleared: " UiKeyCaption(setting))
+        return
+    }
+    key := NormalizeKey(raw)
+    if (key = "") {
+        SetStatus("'" raw "' is not a valid hotkey - not applied")
+        try App.Ui[setting].Text := App.Settings[setting]
+        return
+    }
+    ; conflict check: same normalized key, global scope (UI binds are
+    ; global), ANY profile, regardless of Enabled - the UI bind wins
+    ; and the losers are disabled so they cannot resurface silently.
+    conflicts := UiKeyConflicts(key)
+    if (conflicts.Count > 0) {
+        plist := ""
+        total := 0
+        for pname, n in conflicts {
+            plist .= (plist = "" ? "" : ", ") pname " (" n ")"
+            total += n
+        }
+        ans := MsgBox("The hotkey " key " is already used by " total " binding(s) in profile(s): " plist ".`n`nApplying this UI keybind will DISABLE those binding(s) in every profile - the UI function takes precedence.`n`nApply anyway?", App.Name, "YesNo Icon! Default2")
+        if (ans != "Yes") {
+            try App.Ui[setting].Text := App.Settings[setting]
+            SetStatus("UI keybind not applied")
+            return
+        }
+        UiKeyDisableConflicts(key)
+    }
+    App.Settings[setting] := key
+    SaveSettings()
+    RegisterAppHotkeys()
+    SetStatus("UI keybind " key " applied" (conflicts.Count > 0 ? " - conflicting bindings disabled" : ""))
+}
+
+; Profile bindings conflicting with a proposed UI keybind: same
+; normalized key at global scope, hotkey-triggered only (hotstring/
+; pixel triggers never sit on a global hotkey). Returns
+; Map(profileName -> matching binding count).
+UiKeyConflicts(key) {
+    hits := Map()
+    for pname, profile in App.Profiles {
+        n := 0
+        for id, b in profile {
+            k := b["Key"]
+            if (SubStr(k, 1, 3) = "hs:" || SubStr(k, 1, 3) = "px:")
+                continue
+            if (k = key && b["Scope"] = "")
+                n++
+        }
+        if (n > 0)
+            hits[pname] := n
+    }
+    return hits
+}
+
+; The override half of the conflict resolution: disable every
+; conflicting binding in EVERY profile (not just the active one) so
+; a later profile switch cannot resurrect the collision.
+UiKeyDisableConflicts(key) {
+    for pname, profile in App.Profiles {
+        for id, b in profile {
+            k := b["Key"]
+            if (SubStr(k, 1, 3) = "hs:" || SubStr(k, 1, 3) = "px:")
+                continue
+            if (k = key && b["Scope"] = "")
+                b["Enabled"] := false
+        }
+    }
+    RegisterAllHotkeys()   ; reconcile the active profile immediately
+    SetDirty()
+    RefreshGuiData()
+}
+
+; Profile quick-switch popup (UI-keybind feature): a small
+; always-on-top window with one button per profile - click and the
+; profile hotswaps. Rebuilt on every show so the button list always
+; matches the current profile set.
+ShowProfilePopup() {
+    try if IsObject(App.ProfilePop)
+        App.ProfilePop.Destroy()
+    names := []
+    for name, profile in App.Profiles
+        names.Push(name)
+    g := Gui("+AlwaysOnTop -MaximizeBox +OwnDialogs", App.Name " - Switch profile")
+    App.ProfilePop := g
+    g.BackColor := App.Theme["Background"]
+    ThemedFont(g, "s10 c" App.Theme["Text"])
+    g.Add("Text", "x12 y10 w216 h22 " TransOpt() "", "Active: " App.ActiveProfile)
+    y := 40
+    for , name in names {
+        b := g.Add("Button", "x12 y" y " w216 h30" (name = App.ActiveProfile ? " Default" : "") BtnBg(), name)
+        b.OnEvent("Click", ProfilePopSwitch)
+        y += 36
+    }
+    g.OnEvent("Escape", (*) => ProfilePopHide())
+    g.OnEvent("Close", (*) => ProfilePopHide())
+    g.Show("w240 h" (y + 4))
+}
+
+ProfilePopSwitch(btn, *) {
+    name := btn.Text
+    ProfilePopHide()
+    SwitchProfile(name)
+}
+
+ProfilePopHide(*) {
+    if IsObject(App.ProfilePop) {
+        try App.ProfilePop.Destroy()
+        App.ProfilePop := 0
+    }
 }
 
 ; =============================================================
@@ -2909,7 +3238,15 @@ class Tips {
 ; Theme["Control"]; AutoHotkey ignores background colors on native
 ; buttons, so the .ahk is visually unchanged there.
 BtnBg() {
-    return " +Background" App.Theme["Control"]
+    ; * Windows-only in the Keysharp mirror: Eto's GTK3 backend
+    ;   implements control backgrounds as a flat CSS background-color
+    ;   PLUS "background-image: none", which wipes the theme's animated
+    ;   hover/press gradients off every button (user report: no hover
+    ;   feedback on Linux - it was NOT a GTK issue). Here (plain AHK
+    ;   on Windows) native buttons ignore background colors anyway, so
+    ;   the option is cosmetic; the IsWindowsOS() guard keeps both
+    ;   files mechanically mirrored.
+    return IsWindowsOS() ? " +Background" App.Theme["Control"] : ""
 }
 
 ; * Runtime OS detection: a compiled .cks may be built on one platform
@@ -3287,6 +3624,26 @@ BuildMainGui() {
     App.Ui["SendModeDDL"].OnEvent("Change", OnSendModeChange)
     App.Ui["SendModeLbl"].Visible := App.Settings["AdvancedMode"]
     App.Ui["SendModeDDL"].Visible := App.Settings["AdvancedMode"]
+
+    ; --- UI-function keybinds + sound toggle (section 7d) ---
+    row11 := row10 + rowH
+    g.Add("Text", XC(10) YC(row11) " w" lblW " h24 " TransOpt() "", "UI keybind sound effects (a distinct beep per function)")
+    App.Ui["UiSoundsBtn"] := g.Add("Button", XC(350) YC(row11 - 2) " w100 h28" BtnBg()
+        , App.Settings["UiSounds"] ? "Disable" : "Enable")
+    App.Ui["UiSoundsBtn"].OnEvent("Click", ToggleUiSounds)
+
+    row12 := row11 + rowH
+    g.Add("Text", XC(10) YC(row12) " w470 h24 " TransOpt() "", "Keybinds for UI functions - type a hotkey (e.g. ^!s); empty = off. A UI keybind overrides conflicting profile binds.")
+    row13 := row12 + rowH
+    UiKeySettingsRow(g, "UiKeySuspend", row13)
+    row14 := row13 + rowH
+    UiKeySettingsRow(g, "UiKeyHideShow", row14)
+    row15 := row14 + rowH
+    UiKeySettingsRow(g, "UiKeyRecord", row15)
+    row16 := row15 + rowH
+    UiKeySettingsRow(g, "UiKeyProfiles", row16)
+    row17 := row16 + rowH
+    UiKeySettingsRow(g, "UiKeyExit", row17)
 
 
     ; -- Tab 7: Usage Guide - split into INNER sub-tabs (user request:
@@ -3846,6 +4203,14 @@ RefreshSettingsWidgets() {
             App.Ui["RepeatDelayUD"].Value := App.Settings["RepeatDelay"]
         if App.Ui.Has("SendModeDDL")
             App.Ui["SendModeDDL"].Choose(SmLabelIndex(App.Settings["SendMode"]))
+        ; UI-keybind controls are global settings, but keep every tab
+        ; honest after a profile switch (same write-through spirit).
+        if App.Ui.Has("UiSoundsBtn")
+            App.Ui["UiSoundsBtn"].Text := App.Settings["UiSounds"] ? "Disable" : "Enable"
+        for , def in UiKeyFuncs() {
+            if App.Ui.Has(def[1])
+                App.Ui[def[1]].Text := App.Settings[def[1]]
+        }
     } catch as Err {
         LogError("settings refresh: " Err.Message)
     }

@@ -175,16 +175,23 @@ Section `[SETTINGS]`, next to the script. Encoding is normalized automatically o
 | `ActiveProfile` | `Default` | any name | Profile active at startup. |
 | `ShellCmd` | `cmd` | shell Id | Shell for `&` commands — a detected-shell Id. Backward compatible with the older `"cmd"`/`"powershell"` values; an unknown Id falls back to the first detected shell. |
 | `ShellHidden` | `1` | 0–1 | `1` = hide the console when `&` commands run. |
-| `GuiVisible` | `1` | 0–1 | `1` = show the window at launch. Set to `0` when you hide the window or launch with `--silent`; the state persists. |
+| `GuiVisible` | `1` | 0–1 | `1` = show the window at launch. On Windows the persisted state is honored (set to `0` when you hide the window or launch with `--silent`). On Linux/macOS the window **always shows at startup** unless `--silent` is passed (a hidden first launch is indistinguishable from a crashed one); `--show` forces it visible even together with `--silent`. |
 | `StartSuspended` | `0` | 0–1 | `1` = start with all triggers suspended until you press Unsuspend. |
 | `Autosave` | `0` | 0–1 | `1` = save `keybinds.cfg` silently ~0.5 s after every change. |
 | `AdvancedMode` | `0` | 0–1 | `1` = show the Send-mode layer (default Send mode, per-remap/token overrides, AHK Send action). |
+| `UiKeySuspend` | *(empty)* | hotkey | Global hotkey for Suspend/unsuspend (e.g. `^!s`); empty = off. |
+| `UiKeyHideShow` | *(empty)* | hotkey | Global hotkey for hide/show the main window. |
+| `UiKeyRecord` | *(empty)* | hotkey | Global hotkey for start/stop macro recording. |
+| `UiKeyProfiles` | *(empty)* | hotkey | Global hotkey for the profile-switcher popup. |
+| `UiKeyExit` | *(empty)* | hotkey | Global hotkey for Exit (still honors the unsaved-changes prompt). |
+| `UiSounds` | `0` | 0–1 | `1` = play a distinct `SoundBeep` for each UI-function keybind (hide/show differ). |
 
 Notes:
 
 - The repeat settings, shell selection and console visibility are **per-profile** — they are written through to the active profile's `set:` lines in `keybinds.cfg` on every change, and re-loaded on a profile switch. The INI copies are the app-level fallback.
 - `DoRepeatOutputs`, `RepeatBuffer`, `RepeatDelay`, `ActiveProfile`, `ShellCmd` and `ShellHidden` are written by the single exit hook (every exit path).
-- `StartSuspended`, `Autosave` and `AdvancedMode` are persisted **immediately** when toggled in the Settings tab.
+- `StartSuspended`, `Autosave`, `AdvancedMode` and `UiSounds` are persisted **immediately** when toggled in the Settings tab.
+- The `UiKey*` values are persisted when a keybind is applied (typed into its Settings field) or cleared; a UI keybind that collides with profile bindings disables the conflicting bindings (all profiles) after a confirmation dialog.
 - `DoStartup` is *not* persisted — it is seeded from whether the startup shortcut/launcher exists.
 
 ---

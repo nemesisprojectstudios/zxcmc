@@ -8,7 +8,7 @@ The project ships two source files:
 
 | Runnable | Runtime | Platforms | Notes |
 |---|---|---|---|
-| `zxcmc.ks` | [Keysharp](https://github.com/keysharp-org/Keysharp) ([docs](https://keysharp-org.github.io/KeysharpDocs), [releases](https://github.com/keysharp-org/Keysharp/releases)) | Windows / Linux / macOS | **The supported runtime.** Written in AutoHotkey v2 syntax with platform branches (`#Requires capability`, `#if WINDOWS`). |
+| `zxcmc.ks` | [Keysharp](https://github.com/keysharp-org/Keysharp) ([docs](https://keysharp-org.github.io/KeysharpDocs), [releases](https://github.com/keysharp-org/Keysharp/releases)) | Windows / Linux / macOS | **The supported runtime.** Written in AutoHotkey v2 syntax with platform branches (`#if WINDOWS`, runtime OS detection). |
 | `zxcmc.ahk` | Keysharp *or* plain [AutoHotkey v2.0](https://www.autohotkey.com/) | Windows | The original AutoHotkey-style source. Runs on both Keysharp and plain AutoHotkey v2.0 (GUI offsets are translated automatically — see [Building](#building)). |
 
 Compiled `.cks` assemblies are **not committed** to the repository; they are built by [GitHub Actions](.github/workflows/build.yml) (one runner per target OS, since Keysharp cannot cross-compile) and attached to Releases on tagged commits.
@@ -65,6 +65,7 @@ Pre-built binaries are attached to GitHub **Releases**, produced for every tagge
 
 - **Tray menu** — single-click show/hide, Save/Load, Import…/Export…, a Profiles submenu, *Record Macro…*, Exit.
 - **Suspend / Start as suspended** — the sidebar *Suspend* button pauses ALL trigger interception until unsuspended (F1, the window and the tray stay live); the Settings tab can start the app suspended.
+- **UI function keybinds** — optional global hotkeys for Suspend/unsuspend, hide/show window, record macro, a quick **profile-switcher popup** and Exit, assignable in the Settings tab; conflicting profile binds are disabled (with a warning) so the UI function wins, and each function can play its own `SoundBeep` cue (hide/show differ). See [USAGE](docs/USAGE.md#ui-function-keybinds).
 - **Autosave** — optional: changes persist silently a moment after every edit.
 - **Advanced mode** — reveals the Send-mode layer: a default Send mode (per profile), per-remap Send mode overrides, per-token modes and the AHK Send action in the Macro Builder (Send/Input/Event/Play/InputThenPlay, doc-verified on both engines).
 - **Validated import with a confirmation gate** — imported configs are parsed fully first; malformed lines are rejected and reported; nothing activates until you choose *Yes* (activate) / *No* (import disabled) / *Cancel* (undo). The Profiles tab's Import... uses the same gate.
@@ -84,8 +85,9 @@ Pre-built binaries are attached to GitHub **Releases**, produced for every tagge
 ### Windows / Linux / macOS — Keysharp (supported runtime)
 
 1. Install [Keysharp](https://github.com/keysharp-org/Keysharp) ([documentation](https://keysharp-org.github.io/KeysharpDocs), [releases](https://github.com/keysharp-org/Keysharp/releases)). It requires the **.NET 10 runtime**. Windows currently has the broadest compatibility.
-2. Run `zxcmc.ks` with the `keysharp` executable (or run a Release's compiled `.cks` assembly with Keysharp). The script declares `#Requires capability InputMonitoring, InputControl, WindowMonitoring` — off-Windows, first runs may show authorization dialogs, and a denied capability makes Keysharp exit with an error naming it.
-3. Optional: launch with `--silent` to start with the window hidden (this is the argument the built-in *Run at startup* shortcut uses).
+2. Run `zxcmc.ks` with the `keysharp` executable (or run a Release's compiled `.cks` assembly with Keysharp). The script no longer declares `#Requires capability` — that directive prompted/exited before any UI existed and froze GUI-launched executables on Linux when no authorization agent was available. Registration of hotkeys is attempted and any failure is logged to `error.log` instead.
+3. Visibility: on Linux/macOS the window **always shows at startup** (a hidden first launch is indistinguishable from a crashed one). Launch with `--silent` to start without the window (this is the argument the built-in *Run at startup* shortcut uses); `--show` forces it visible even together with `--silent`. On Windows the persisted visibility is honored as before.
+4. If startup itself fails, ZxCMC now logs the error and force-shows its window (or a message box when even that is impossible) instead of leaving an invisible process behind.
 
 Expected files next to the script (all optional — sensible defaults apply if missing): `keybinds.cfg`, `theme.cfg`, `zxcmcsettings.ini`, `icons/`.
 
@@ -178,7 +180,7 @@ The complete tour — sidebar buttons, binding editing, profiles, the export/imp
 - **Settings not saving / mojibake in the INI.** On AutoHotkey the INI must stay UTF-16 (the app re-normalizes it automatically); the Keysharp port normalizes it to BOM-less UTF-8. Either suite can read the other's output for the ASCII values stored here.
 - **`@` actions don't run in a compiled build** — by design; the `@` prefix needs `A_AhkPath` and is disabled when the script is compiled.
 - **Startup toggle** raises a tray tip when the shortcut cannot be written; the Startup folder is per-user, so no elevation is involved.
-- **Keysharp/Linux specifics** — capability prompts on first run; hotkey capture Partial off-Windows (see [Status & caveats](#status--caveats)); startup links are freedesktop `.desktop` entries whose generated name may not match the toggle's check.
+- **Keysharp/Linux specifics** — hotkey capture is Partial off-Windows (see [Status & caveats](#status--caveats)); the window always shows at startup unless `--silent` is passed; startup links are freedesktop `.desktop` entries whose generated name may not match the toggle's check.
 - **Bugs and code-level defects currently open** are tracked with status in [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md).
 
 ---
@@ -188,7 +190,7 @@ The complete tour — sidebar buttons, binding editing, profiles, the export/imp
 | Path | Purpose |
 |---|---|
 | `zxcmc.ahk` | The original implementation (~6000 lines; class-based state, hotkey engine, GUI, tray, config I/O). Runs under Keysharp and plain AutoHotkey v2.0. |
-| `zxcmc.ks` | The Keysharp cross-platform port — a mechanical mirror of the `.ahk` plus platform branches (`#Requires capability`, `#if WINDOWS` guards, restructured UpDown controls) so the two stay diffable. |
+| `zxcmc.ks` | The Keysharp cross-platform port — a mechanical mirror of the `.ahk` plus platform branches (`#if WINDOWS` guards, runtime OS detection, restructured UpDown controls) so the two stay diffable. |
 | `.github/workflows/build.yml` | CI: validates both scripts and compiles them with Keysharp on Windows, Linux and macOS runners; tag builds are attached to Releases. |
 | `examples/` | Titled examples for the configuration files created at runtime. |
 | `icons/` | Row icons for the list views — `gear.ico` (command bindings), `keyboard.ico` (key remaps). |
@@ -200,7 +202,7 @@ The complete tour — sidebar buttons, binding editing, profiles, the export/imp
 ## Status & caveats
 
 1. **Hotkeys / InputHook / Send / GetKeyState: Full on Windows, Partial on Linux/macOS** per Keysharp's porting notes. X11 support is broader; on Wayland, global hotkey capture and PID availability vary by compositor.
-2. **Capability prompts** on first run off-Windows (`#Requires capability InputMonitoring, InputControl, WindowMonitoring`); a denied capability exits with an error naming it.
+2. **Input capabilities off-Windows cannot be queried from the script** in Keysharp v0.0.0.19: the runtime's `RequestCapabilities()` API is not wired for script calls, and the `#Requires capability` directive was removed because it prompted (polkit) / exited *before any UI existed* — a GUI-launched executable with no authorization agent froze invisibly. ZxCMC now simply attempts registration and logs failures. Do not add capability-gated code casually: merely referencing an unresolvable function name makes Keysharp pop a **blocking modal warning dialog at startup**.
 3. **Startup toggle off-Windows**: Keysharp's `FileCreateShortcut` writes freedesktop `.desktop` launcher entries whose generated filename may not match the existence check — the toggle's initial state may need path adjustment per platform (Windows works properly).
 4. **ListView theming** via Win32 LVM messages is compiled out off-Windows (GTK treeview); only the `+Background` GUI option remains.
 5. **Tooltips** (settings controls, filter boxes) are Windows-only — absent elsewhere, never fatal.

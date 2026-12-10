@@ -134,3 +134,57 @@ bindings ran `macro:Name` as a shell command instead of replaying the macro
 command dispatcher now routes `macro:` payloads through the key path, so
 hotstring/pixel bindings reference macro-library entries reliably. Found
 while building the TGM import feature (pixel-triggered TGMacro macros).
+
+## Fixed on `master` (v0.2.0-beta follow-up)
+
+User-reported against the v0.2.0-beta Linux build, fixed directly on
+`master`.
+
+| # | Title (fixed) | Fix, in brief |
+|---|---|---|
+| [14](#14-compiled-linux-executable-froze-on-startup-fixed) | Compiled Linux executable froze on startup | `InitApp` failure guard, tray-menu guard, `#Requires capability` directive removed |
+| [15](#15-ks-started-with-the-ui-hidden-on-linux-fixed) | `.ks` started with the UI hidden on Linux | Off-Windows the UI always shows at startup unless `--silent`; `--show` forces it |
+| [16](#16-no-animated-button-hover-feedback-on-linuxgtk-fixed) | No animated button hover feedback on Linux/GTK | The `+Background` styling in `BtnBg()` (which wipes GTK's animated hover gradients) is now Windows-only |
+
+### 14. Compiled Linux executable froze on startup (FIXED)
+
+The v0.2.0-beta Linux compiled binary could hang before the main window
+appeared. Three contributing causes, all addressed:
+
+- **`#Requires capability` (pre-UI):** under Keysharp this directive
+  triggers a capability/polkit interaction *before* any UI exists; if it
+  fails or blocks, startup dies invisibly. The directive has been removed
+  (see the capability note below).
+- **Swallowed GTK-callback exceptions:** on Linux/GTK an exception thrown
+  during startup is caught by the event loop and vanishes, leaving the
+  process alive with no window. `InitApp` now wraps the whole startup path:
+  on failure the error is logged and the (empty or partial) window is
+  force-shown, so a broken start is visible instead of a silent hang.
+- **Tray-menu failure aborting startup:** building the tray menu is now
+  guarded; if it fails the error is logged and the main window is shown
+  anyway.
+
+**Related Keysharp v0.0.0.19 caveat:** the `RequestCapabilities()` API
+exists in `Keysharp.Core.dll` but is not reachable from scripts in this
+release. Worse, merely *referencing* an unresolvable function name makes the
+script emit a **blocking modal warning dialog at bootstrap** (unset-name
+warnings surface before the UI), which by itself looks exactly like the
+startup freeze above. The script therefore no longer references the API at
+all; capability-related failures are caught and logged per hotkey
+registration instead.
+
+### 15. `.ks` started with the UI hidden on Linux (FIXED)
+
+With `GuiVisible=0` saved, the Linux `.cks` assembly launched with no
+window - indistinguishable from a crash unless you knew about the tray icon.
+Off-Windows the UI now **always shows at startup** unless `--silent` is
+passed explicitly. `--show` overrides `--silent` for one launch. On Windows
+the saved `GuiVisible` setting is still honored.
+
+### 16. No animated button hover feedback on Linux/GTK (FIXED)
+
+Not a GTK bug in the end: ZxCMC's own `BtnBg()` helper applied a
+`+Background`/CSS background to themed buttons, which on GTK3 replaces the
+class's animated hover gradient with a flat color. The styling is now
+applied on Windows only; Linux/macOS buttons keep the toolkit's native hover
+animation.
