@@ -72,7 +72,8 @@ jobs:
           if ! gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
             gh release create "$tag" --repo "$repo" --target "${{ github.sha }}" \
               --title "ZxCMC $tag" \
-              --notes "Automated builds of $tag (Keysharp $KEYSHARP_VERSION)." || true
+              --notes "Automated builds of $tag (Keysharp $KEYSHARP_VERSION)." \
+              --prerelease || true
           fi
           # rebuild semantics: replace every existing release asset
           # (list all releases, incl. drafts - the /tags lookup misses them)
@@ -213,7 +214,8 @@ jobs:
           if ! gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
             gh release create "$tag" --repo "$repo" --target "${{ github.sha }}" \
               --title "ZxCMC $tag" \
-              --notes "Automated builds of $tag (Keysharp $KEYSHARP_VERSION)." || true
+              --notes "Automated builds of $tag (Keysharp $KEYSHARP_VERSION)." \
+              --prerelease || true
           fi
           files="$(find "dist/${{ matrix.slug }}" -type f \( -name '*.zip' -o -name '*.tar.gz' \))"
           echo "uploading:"; echo "$files"
