@@ -359,7 +359,12 @@ The tray icon is the fastest way to work with ZxCMC in the background:
   is not reliably applied under GTK (documented in the source); the window
   still functions at its default size.
 - **Errors and logs.** Anything unexpected is appended to `error.log` inside
-  the OS application-data directory (`ZxCMC` folder).
+  the OS application-data directory (`ZxCMC` folder). Since v0.2.4 the log
+  also captures uncaught crashes (global `OnError` handler) and every exit
+  (`exit: reason=… code=…`). For hook-path bisection set `ZXCMC_NO_HOOKS=1`:
+  all global hotkey/hotstring registration is then skipped (one-time log
+  entry) - if the client survives with it set, a failure lives in the
+  keysharp-input hook path, not in ZxCMC.
 
 ### Platform notes
 

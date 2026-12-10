@@ -70,6 +70,16 @@
 SetWinDelay(-1)
 SetControlDelay(-1)
 
+; * global uncaught-error net (v0.2.4 diagnostics). #ErrorStdOut
+;   sends any exception escaping our try/catch guards to the process
+;   stderr and exits - invisible for a GUI-launched executable, and
+;   the reason "empty error.log" used to accompany every silent
+;   death. OnError catches what our own guards miss, logs it to
+;   error.log and returns 1 to suppress the default stderr exit, so
+;   the failure at least lands where the user can find it. Registered
+;   before InitApp() so nothing can fail unobserved.
+OnError(LogCrash)
+
 ; * startup entry point - everything below it is definitions
 InitApp()
 
@@ -355,9 +365,26 @@ InitAppInner() {
 ;   suspended skips the profile binds exactly like the old
 ;   UnregisterAllHotkeys() sweep did.
 RegisterDeferredHotkeys() {
-    if (!App.Suspended)
-        RegisterAllHotkeys()
-    RegisterAppHotkeys()
+    ; * fully guarded (v0.2.4): an uncaught exception here fires inside
+    ;   a timer after the UI is up - the exact "UI loads, then dies
+    ;   with an empty log" signature before OnError existed.
+    try {
+        n := 0
+        if (!App.Suspended) {
+            RegisterAllHotkeys()
+            n := App.ActiveHotkeys.Count
+        }
+        RegisterAppHotkeys()
+        nUi := 0
+        try nUi := App.ActiveHotkeys.Count - n
+        LogError("deferred registration done: " n " profile variant(s)" (nUi > 0 ? " + " nUi " ui" : "") (App.Suspended ? " (start suspended: profile binds down)" : ""))
+    } catch as Err {
+        LogError("deferred hotkey registration failed: " Err.Message)
+        try if (Err.Extra != "")
+            LogError("  extra: " Err.Extra)
+        try if (Err.Stack != "")
+            LogError("  at: " Err.Stack)
+    }
 }
 
 ; =============================================================
@@ -416,6 +443,24 @@ LogError(msg) {
     }
 }
 
+; --- global uncaught-error handler (see the OnError note above) ---
+; * err is the thrown Error object. Returning 1 suppresses the
+;   default #ErrorStdOut behavior (stderr print + exit); the failure
+;   is preserved in error.log instead. Every accessor is try-wrapped:
+;   a crash INSIDE the crash logger would be unobservable.
+LogCrash(err, *) {   ; * variadic: Keysharp 0.0.0.19 calls OnError handlers with 2 args (AHK v2 with 1)
+    msg := "uncaught: " err.Message
+    try msg .= "  what: " err.What
+    try msg .= "  file: " err.File
+    try msg .= "  line: " err.Line
+    LogError(msg)
+    try if (err.Extra != "")
+        LogError("  extra: " err.Extra)
+    try if (err.Stack != "")
+        LogError("  at: " err.Stack)
+    return 1
+}
+
 Notify(msg, *) {
     ; TrayTip replacement (see SetStatus comment); extra args from the
     ; old call sites (title, options) are accepted and ignored.
@@ -464,9 +509,15 @@ SetDirty() {
 }
 
 ; Silent debounced autosave (armed by SetDirty when Autosave is on).
+; * timer callback: an uncaught throw here would kill the process
+;   silently after the UI is up (v0.2.4 audit) - guard and log.
 AutosaveFire() {
-    if (App.Settings["Autosave"] && App.IsDirty)
-        SaveConfig(App.ConfigFile, true)
+    try {
+        if (App.Settings["Autosave"] && App.IsDirty)
+            SaveConfig(App.ConfigFile, true)
+    } catch as Err {
+        LogError("autosave failed: " Err.Message)
+    }
 }
 
 ; Total number of bindings across all profiles.
@@ -1639,6 +1690,21 @@ HkVariantName(key, icp) {
 ;   native event taps. Compile-time scoped so the plain AutoHotkey v2
 ;   mirror (Windows-only) never sees the #if blocks.
 LinuxHotkeysBlocked() {
+    ; * manual kill-switch (v0.2.4 diagnostics): ZXCMC_NO_HOOKS=1
+    ;   skips ALL global hotkey/hotstring registration on every
+    ;   platform - bisects whether the failure lives in the hook path
+    ;   (process survives with the variable set) or elsewhere.
+    static noHooks := unset
+    if !IsSet(noHooks)
+        noHooks := (EnvGet("ZXCMC_NO_HOOKS") != "")
+    if (noHooks) {
+        static noHooksLogged := false
+        if !noHooksLogged {
+            noHooksLogged := true
+            LogError("ZXCMC_NO_HOOKS=1 - global hotkey/hotstring registration skipped (diagnostics)")
+        }
+        return true
+    }
 #if LINUX
     static notified := false
     sock := EnvGet("KEYSHARP_INPUT_SOCKET")
@@ -3207,9 +3273,15 @@ TgmSelectFile(*) {
 }
 
 TgmSpinTick(*) {
-    frames := ["|", "/", "-", "\"]
-    App.TgmSpin := Mod(App.TgmSpin + 1, 4)
-    try App.TgmSpinLbl.Text := "Interpreting " frames[App.TgmSpin + 1] "  " App.TgmDone "/" App.TgmTotal
+    ; * timer callback: fully guarded (v0.2.4 audit) - the spinner must
+    ;   never be able to kill the import.
+    try {
+        frames := ["|", "/", "-", "\\"]
+        App.TgmSpin := Mod(App.TgmSpin + 1, 4)
+        App.TgmSpinLbl.Text := "Interpreting " frames[App.TgmSpin + 1] "  " App.TgmDone "/" App.TgmTotal
+    } catch as Err {
+        LogError("tgm spinner: " Err.Message)
+    }
 }
 
 TgmRunImport(file) {
@@ -7781,6 +7853,11 @@ DoExit(*) {
 ;   Cancel = return 1 (veto, stay). A failed save is surfaced
 ;   instead of silently exiting with the config destroyed.
 ExitFunc(ExitReason, ExitCode) {
+    ; * every exit path lands in the log (v0.2.4 diagnostics): an exit
+    ;   reason here proves the process reached a clean shutdown; its
+    ;   absence with a dead process points at an uncaught crash (now
+    ;   also captured by OnError) or a native/runtime abort.
+    LogError("exit: reason=" ExitReason " code=" ExitCode)
     try SaveSettings()
     catch as Err {
         LogError("exit settings save failed: " Err.Message)

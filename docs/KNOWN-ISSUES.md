@@ -239,6 +239,35 @@ full launch-flow trace and a release-binary comparison against v0.1.0-beta.
 |---|---|---|
 | [20](#20-compiled-linux-executable-froze-root-cause-traced-and-fixed) | Compiled Linux executable froze (root cause traced and fixed) | `LinuxHotkeysBlocked()` probe skips global hotkey registration when the keysharp-input control socket is absent (the first `Hotkey()` call deadlocks the 0.0.0.19 Linux hook thread); startup-recovery window no longer crashes on unloaded theme/settings; startup errors now log `Extra` + `Stack` |
 
+### 18. Settings tab fell apart on GTK (FIXED)
+
+Three symptoms, one root cause class (fixed-geometry single column):
+
+- **Rows below "advanced mode" missing** — the single-column stack needed
+  750px+ inside the 820px tab, but `InitialWinSize` clamps the window to
+  `A_ScreenHeight - 120`; on shorter screens everything after row 9 was
+  clipped into nothing. The tab is now **two-column** (general settings on
+  the left, UI-function keybinds on the right), capping the stack at 474px
+  so the full page fits even the 600px minimum window.
+- **Wrapped, cut-off labels** — "Start as suspended (unsuspend manually to
+  arm triggers)" and "Advanced mode (Send modes and advanced output
+  options)" exceeded the 330px label width at GTK font metrics; the second
+  line was clipped by the fixed 24px height. Labels were shortened; the
+  removed context moved into tooltips (Windows) and the usage guide.
+- **"Just two numbers and up/down arrows"** — Keysharp UpDowns are
+  standalone NumericUpDown controls that render minimally on GTK. Replaced
+  with plain number Edits (identical look on both runtimes); the change
+  handlers clamp out-of-range/garbage input exactly like the old UpDown
+  ranges did.
+
+### 19. Settings controls were stuck in place on resize (FIXED)
+
+`GuiSize` already followed the lists, tab control and status strip, but the
+Settings-tab buttons/edits/dropdowns kept their design x forever. They are
+now delta-anchored (`GetPos` + shift) to the tab's right border on every
+resize, in both runtimes; the TGM-import path edit follows too. Labels stay
+left-anchored by design.
+
 ### 20. Compiled Linux executable froze (root cause traced and fixed)
 
 **Symptom (v0.2.0-beta through v0.2.2-beta, unchanged):** the compiled Linux
@@ -289,31 +318,60 @@ GUI rig):**
   alongside the message, which is what turned the opaque "Regular
   expression compile error" style failures into diagnosable entries.
 
-### 18. Settings tab fell apart on GTK (FIXED)
+## Fixed on `master` (v0.2.4-beta follow-up)
 
-Three symptoms, one root cause class (fixed-geometry single column):
+User-reported against the v0.2.3-beta Linux build: the UI loads, then the
+process dies; `error.log` is completely empty even though keysharp-input,
+keysharp-desktop and the runtime are installed and current. SIGTERM is
+handled by the (frozen) window. Compared the full launch flow, UI code and
+timers against v0.1.0-beta.
 
-- **Rows below "advanced mode" missing** — the single-column stack needed
-  750px+ inside the 820px tab, but `InitialWinSize` clamps the window to
-  `A_ScreenHeight - 120`; on shorter screens everything after row 9 was
-  clipped into nothing. The tab is now **two-column** (general settings on
-  the left, UI-function keybinds on the right), capping the stack at 474px
-  so the full page fits even the 600px minimum window.
-- **Wrapped, cut-off labels** — "Start as suspended (unsuspend manually to
-  arm triggers)" and "Advanced mode (Send modes and advanced output
-  options)" exceeded the 330px label width at GTK font metrics; the second
-  line was clipped by the fixed 24px height. Labels were shortened; the
-  removed context moved into tooltips (Windows) and the usage guide.
-- **"Just two numbers and up/down arrows"** — Keysharp UpDowns are
-  standalone NumericUpDown controls that render minimally on GTK. Replaced
-  with plain number Edits (identical look on both runtimes); the change
-  handlers clamp out-of-range/garbage input exactly like the old UpDown
-  ranges did.
+| # | Title (fixed) | Fix, in brief |
+|---|---|---|
+| [21](#21-silent-deaths-with-an-empty-error-log-observability-overhauled) | Silent deaths with an empty `error.log` (observability overhauled) | global `OnError` crash logger, exit-reason logging, guarded timer callbacks, `ZXCMC_NO_HOOKS=1` diagnostics kill-switch |
 
-### 19. Settings controls were stuck in place on resize (FIXED)
+### 21. Silent deaths with an empty `error.log` (observability overhauled)
 
-`GuiSize` already followed the lists, tab control and status strip, but the
-Settings-tab buttons/edits/dropdowns kept their design x forever. They are
-now delta-anchored (`GetPos` + shift) to the tab's right border on every
-resize, in both runtimes; the TGM-import path edit follows too. Labels stay
-left-anchored by design.
+**Root mechanism of the empty log (found, and it is ours):** the scripts run
+under `#ErrorStdOut` (added in the v0.2.2 hardening pass). Any exception that
+escapes our own `try`/`catch` guards is printed to the *process stderr* and
+the process exits. A GUI-launched executable has no visible stderr, and our
+`LogError` only ever sees exceptions we caught ourselves - so an uncaught
+failure produces **exactly** the reported signature: UI up, process gone, log
+empty. (Redirecting stderr from script was investigated and is not possible:
+Keysharp 0.0.0.19 builtin objects such as `Clr`/`Json` are unreachable from
+script code.)
+
+**v0.1.0 comparison:** function-level diff of `zxcmc.ks`/`zxcmc.ahk` between
+v0.1.0-beta and master found no runtime-level suspect in our own code - the
+launch flow, `GuiSize`, window sizing and event handlers are all guarded at
+least as well as in v0.1.0, which predates `#ErrorStdOut` (so on 0.0.0.18 the
+same uncaught failure would have shown a visible error dialog instead of dying
+silently). The regression therefore correlates with the 0.0.0.19
+keysharp-input hook path that v0.1.0's runtime never used - and it may be an
+exception, not a deadlock, now that the component is installed.
+
+**Fixes (all paths now land in `~/.config/ZxCMC/error.log` / `%APPDATA%\ZxCMC\error.log`):**
+
+- **Global `OnError` crash logger** (`LogCrash`, registered before `InitApp()`)
+  - every uncaught exception is logged with message, `What`, `File`, `Line`,
+    `Extra` and `Stack`, then suppressed instead of silently exiting to
+    invisible stderr. (Implementation note: the handler is variadic because
+    Keysharp 0.0.0.19 calls `OnError` callbacks with two arguments while
+    AutoHotkey v2 passes one.)
+- **Exit-reason logging** - `ExitFunc` logs `reason=` and `code=` on every
+    exit path; a log that ends without an exit line, with no crash entry,
+    means a native/runtime abort rather than a script exception.
+- **Timer-callback audit** - `RegisterDeferredHotkeys`, `AutosaveFire` and
+    `TgmSpinTick` are now fully try/catch-guarded (an uncaught throw in a
+    timer after the UI is up was the most likely silent-death candidate);
+    a `deferred registration done: N profile variant(s)` entry confirms the
+    startup registration actually completed.
+- **`ZXCMC_NO_HOOKS=1` kill-switch** - setting this environment variable
+    (any platform) skips ALL global hotkey/hotstring registration with a
+    one-time log entry. If the process survives with it set, the failure
+    lives in the hook/hotkey path; if it still dies, the failure is
+    elsewhere - this bisects the remaining unknown.
+
+With these in place the next failure report will name its own cause instead
+of presenting an empty log.
