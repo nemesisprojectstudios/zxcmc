@@ -17,6 +17,7 @@ side of the executable/script at startup, and keeps changes unsaved (with a
 - [Importing, exporting, loading](#importing-exporting-loading)
 - [The Profiles tab](#the-profiles-tab)
 - [The Macros tab and Macro Builder](#the-macros-tab-and-macro-builder)
+- [The TGM import tab](#the-tgm-import-tab)
 - [Recording macros](#recording-macros)
 - [The Hotstrings tab](#the-hotstrings-tab)
 - [The Settings tab](#the-settings-tab)
@@ -29,7 +30,7 @@ side of the executable/script at startup, and keeps changes unsaved (with a
 The window is titled **ZxCMC - Crossplatform Macro Client** and is a normal,
 resizable window (minimum size 800x600; the lists follow when you resize).
 
-It contains **seven tabs**:
+It contains **eight tabs**:
 
 | Tab | Purpose |
 |---|---|
@@ -40,6 +41,7 @@ It contains **seven tabs**:
 | Profiles | Save, switch, clone, rename, import/export profiles |
 | Settings | Per-profile repeat, shell, startup, and behavior settings |
 | Usage Guide | Built-in reference split into seven sub-tabs |
+| TGM import | Translate TGMacro project files into remaps and macros |
 
 Press **F1** at any time to hide/show the window (it binds F1 globally before
 anything else, so F1 is still safe to rebind as a trigger inside ZxCMC). Press
@@ -169,6 +171,69 @@ proceeding (visible in the action dialog as the "Wait until return" checkbox).
 Both run in a **hidden** console by design: macro steps should not interrupt
 you with windows (use a Command Mapper binding if you want a visible
 console).
+
+## The TGM import tab
+
+The **TGM import** tab translates [TGMacro](https://github.com/trksyln/TGMacro)
+project files (`.tgmacroproj` / `.tgm`) into ZxCMC bindings and macros. Both
+export generations are understood:
+
+- the **v2.x format** of the public TGMacro repository
+  (`"FileType":"TGMacro Project"`, `Name`/`Trigger`/`Actions` records), and
+- the **v3.x compact format** (`"FileType":"TGM Gaming Macro Project
+  (TGMacro)"`, e.g. Version 3.051: `MacroName`/`TriggerKey`/`Actions`).
+
+### How to import
+
+1. Press **Select TGMacro file...** and pick the exported project file.
+2. The interpreter runs (loading spinner) and the briefing reports the file's
+   FileType/Version, the macro count (enabled/disabled) and how every macro
+   was translated.
+3. The **results window** lists each macro with its trigger, translation
+   form, action steps and notes. Double-click a row to see the exact stored
+   sequence. Uncheck every macro you want to skip.
+4. **Proceed** imports the checked macros into the **current profile** (one
+   Ctrl+Z undoes the whole import). **Review results...** re-opens the window
+   for the last import.
+
+### Translation rules
+
+- A macro whose actions are **all whole-key presses** (no waits, no mouse, no
+  text steps) with a press/toggle trigger becomes a **1:N remap** - trigger
+  `Q` with actions Z, X, Enter becomes a remap with output `ZX{Enter}`.
+- Everything else becomes a **structured macro sequence** in the macro
+  library (the Macros tab grammar: `kp:`/`kd:`/`ku:`/`w:`/`mm:`/`snd:`
+  tokens), referenced by a `macro:Name` remap. Actions are mirrored exactly,
+  including recorded down -> wait -> up pairs and millisecond waits.
+- **Triggers:** TGMacro fires keyboard/mouse triggers on its secondary key,
+  optionally gated by a held primary key. A modifier primary
+  (Shift/Ctrl/Alt/Win) becomes the matching AHK hotkey modifier (`Shift+Z`
+  -> `+Z`); any other primary is approximated (secondary key only) and
+  noted. Mouse buttons (LButton ... XButton2) are supported as triggers.
+- **Trigger methods:** `Press` -> press; `Hold` (replay while held) ->
+  repeat-while-held (`trg:repeat`); `Toggle` -> imported as press, with a
+  note in the results window.
+- **Pixel triggers** (v2.x format) become macro-library entries carrying a
+  `px:x,y,RRGGBB,to|from` token - the standard pixel watcher arms them.
+- **Disabled macros** (`Enable=0`) import with their binding disabled
+  (pixel-triggered ones without the `px:` token), mirroring the source file.
+- **Trigger conflicts** with an existing enabled binding in the current
+  profile import **disabled**, so the existing binding keeps working.
+- Imported macro names that already exist get a ` (TGM n)` suffix.
+
+### Caveats
+
+- OEM punctuation triggers/actions (`; = , - . / [ ] \ ' backtick`) follow
+  the **US layout** (TGMacro records virtual keys; other layouts differ).
+- TGMacro's `MacroSettings` (`LegacyMode`, `InputLimit`) have no ZxCMC
+  equivalent and are ignored.
+- TGMacro pixel-triggered macros replay continuously while the color
+  matches; ZxCMC pixel watchers fire once per color transition.
+- The v3.x wait/mouse/text action field names are not publicly documented;
+  the reader accepts the documented v2.x names plus the most plausible
+  compact aliases (`Key`, `KeyMethod`, `WaitFor`, `MouseKey`, `Text`, ...).
+  Unrecognized trigger codes and unknown action shapes are reported in the
+  macro's notes instead of failing the import.
 
 ## Recording macros
 

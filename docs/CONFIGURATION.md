@@ -154,6 +154,15 @@ The interpreter (`RunMacroSequence` / `ExecuteMacroToken`) is fault-tolerant: ba
 
 ---
 
+### Where TGMacro imports land
+
+The TGM import tab (see [USAGE](USAGE.md#the-tgm-import-tab)) generates only
+standard grammar: `macro:Name` entries in the active profile's macro library,
+key-remap bindings (whose outputs are either concatenated keys or
+`macro:Name` references) and `px:x,y,RRGGBB,to|from` pixel-watch tokens/keys.
+No new cfg syntax exists for imports; imported entries are edited like any
+other binding or macro.
+
 ## `zxcmcsettings.ini`
 
 Section `[SETTINGS]`, next to the script. Encoding is normalized automatically on first load: **the AutoHotkey suite keeps it UTF-16 with a BOM** (the only Unicode encoding the Win32 INI APIs support); **the Keysharp port normalizes to BOM-less UTF-8**. Either suite can read the other's output for the ASCII values stored here. See `examples/zxcmcsettings-zxlinuxexample.ini`.

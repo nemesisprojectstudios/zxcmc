@@ -50,6 +50,7 @@ Pre-built binaries are attached to GitHub **Releases**, produced for every tagge
 - **Profiles** — bindings, macros, per-profile repeat settings, and (Advanced) Send modes bundled per profile: switch / clone / create / rename / export / import / delete, plus copy-the-selection-to-any-profile (Save to...).
 - **Macro recorder** — record keystrokes from the tray menu (keyboard-only, `Esc` stops, recorded text is auto-escaped for `Send`); recordings are saved into the macro library of the active profile.
 - **Macros tab** — manage the macro library (create/edit/delete, run once as a test, "Assign to key..."). A remap output of `macro:Name` replays the named library entry, so editing a macro updates every binding that references it.
+- **TGM import** — translate TGMacro project files (`.tgmacroproj`/`.tgm`; both the v2.x and v3.x export formats) into ZxCMC from a dedicated tab: pure key-press macros become 1:N remaps, everything else becomes macro sequences with triggers, waits, mouse moves, text and pixel triggers mirrored action-for-action; a briefing and a review window let you inspect and skip macros before importing into the current profile (see [USAGE](docs/USAGE.md#the-tgm-import-tab)).
 - **Per-app window scoping** — append a WinTitle criterion such as `ahk_exe chrome.exe` to any binding to fire it only in matching windows.
 
 **Management**

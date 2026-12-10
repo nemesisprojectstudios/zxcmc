@@ -92,6 +92,18 @@ class App {
     static TabOrigins := Map()   ; tab name -> [displayAreaX, displayAreaY] in client coords (plain AHK v2 only)
     static CurTab := ""          ; which tab container the next XC()/YC() call resolves against
     static PhantomProfiles := Map() ; profiles restored from the INI but absent from the cfg (never persisted while empty)
+    static TgmBusy := false         ; TGM import reentrancy guard
+    static TgmRows := []            ; last TGM import translation rows
+    static TgmParsed := 0           ; last TGM parse result
+    static TgmBriefTxt := ""        ; last TGM import briefing text
+    static TgmFile := ""            ; last TGM project file path
+    static TgmSpin := 0             ; TGM spinner frame index
+    static TgmDone := 0             ; TGM spinner progress
+    static TgmTotal := 0
+    static TgmSpinLbl := 0          ; TGM spinner label control
+    static TgmResGui := 0           ; TGM results window
+    static TgmResLV := 0
+    static TgmResDetail := 0
     ; // ExitConfirmed removed - written in ExitFunc but never read
     static CTab := 1
     static MainGui := 0
@@ -1868,6 +1880,12 @@ BindCmd(id, *) {
     payload := b["Action"]
     if (payload = "")
         return
+    if (SubStr(payload, 1, 6) = "macro:") {
+        ; macro-library references on command-surface triggers
+        ; (hotstrings / pixel bindings) replay through the key path
+        BindKey(id)
+        return
+    }
     try {
         if (SubStr(payload, 1, 2) = "&&" || SubStr(payload, 1, 2) = ">>" || SubStr(payload, 1, 2) = "@@") {
             ; doubled prefix: strip one char and run through the
@@ -2029,6 +2047,898 @@ RegisterAppHotkeys() {
         LogError("^z hotkey: " Err.Message)
     }
     HotIf()
+}
+
+; =============================================================
+; 7e. TGM import - TGMacro project file interpreter (user request)
+;
+; Translates TGMacro exported project files (.tgmacroproj / .tgm)
+; into ZxCMC remaps and macro-library entries. Two source format
+; generations are understood:
+;   v2.x (the DataContractJsonSerializer format of the public
+;         TGMacro repository): {"FileType":"TGMacro Project",
+;         "Macros":[{"Name":..,"Trigger":{...},"Actions":[...]}]}
+;   v3.x (the compact format, e.g. FileType "TGM Gaming Macro
+;         Project (TGMacro)", Version 3.051):
+;         {"Macros":[{"MacroName":..,"TriggerType":..,
+;         "TriggerMethod":..,"TriggerKey":..,"Actions":[...]}]}
+; Shared TGMacro enum values (TGMacro/Enums + CSInputs):
+;   ActionTypes        0=MoveMouse 1=MouseButton 2=KeyboardKey 3=Wait 4=Text
+;   KeyPressMethods    0=Press 1=Down 2=Up
+;   TriggerTypes       0=Mouse 1=Keyboard 2=Pixel
+;   TriggerKeyMethods  0=Press 1=Hold 2=Toggle
+;   ColorTriggerMethods 0=ColorMatches 1=ColorNotMatches
+;   MouseKeys          1=Left 4=Right 16=Middle 64=XButton1 256=XButton2
+; TGMacro fires keyboard/mouse triggers on the SECONDARY key
+; (KeyboardKey / MouseKey / v3 TriggerKey), optionally gated by a
+; HELD primary key (MasterKey) - a modifier primary maps onto an
+; AHK hotkey modifier prefix.
+; Translation rules (user-confirmed):
+;   - a macro made ONLY of whole-key presses with no waits under a
+;     press/toggle trigger becomes a 1:N remap (trigger -> the
+;     concatenated output keys)
+;   - everything else becomes a structured macro sequence
+;     (trg:/kp:/kd:/ku:/w:/mm:/snd: tokens) referenced by a
+;     macro:Name remap; pixel-triggered macros become macro-library
+;     entries carrying a px: token (the pixel watcher arms them)
+;   - Hold triggers -> trg:repeat; Toggle triggers -> press + note
+;   - Enable=0 and trigger conflicts import with the binding
+;     DISABLED - nothing is silently dropped
+; =============================================================
+
+; --- minimal JSON reader (TGMacro project files are plain JSON) ---
+
+TgmJsonParse(s) {
+    s := Trim(s)
+    if (SubStr(s, 1, 1) = Chr(0xFEFF))
+        s := SubStr(s, 2)
+    pos := 1
+    val := TgmJsonVal(s, &pos)
+    n := StrLen(s)
+    while (pos <= n) {
+        c := SubStr(s, pos, 1)
+        if (c = " " || c = "`t" || c = "`r" || c = "`n")
+            pos++
+        else
+            throw Error("unexpected data at offset " pos)
+    }
+    return val
+}
+
+TgmJsonVal(s, &pos) {
+    n := StrLen(s)
+    while (pos <= n) {
+        c := SubStr(s, pos, 1)
+        if (c = " " || c = "`t" || c = "`r" || c = "`n") {
+            pos++
+            continue
+        }
+        if (c = "{")
+            return TgmJsonObj(s, &pos)
+        if (c = "[")
+            return TgmJsonArr(s, &pos)
+        if (c = "`"")
+            return TgmJsonStr(s, &pos)
+        ca := Ord(c)
+        if (c = "-" || (ca >= 48 && ca <= 57))
+            return TgmJsonNum(s, &pos)
+        if (SubStr(s, pos, 4) = "true") {
+            pos += 4
+            return true
+        }
+        if (SubStr(s, pos, 5) = "false") {
+            pos += 5
+            return false
+        }
+        if (SubStr(s, pos, 4) = "null") {
+            pos += 4
+            return ""
+        }
+        throw Error("unexpected character '" c "' at offset " pos)
+    }
+    throw Error("unexpected end of input")
+}
+
+TgmJsonObj(s, &pos) {
+    obj := Map()
+    pos++                       ; consume {
+    n := StrLen(s)
+    TgmJsonSkipWs(s, &pos)
+    if (pos <= n && SubStr(s, pos, 1) = "}") {
+        pos++
+        return obj
+    }
+    Loop {
+        TgmJsonSkipWs(s, &pos)
+        if (pos > n || SubStr(s, pos, 1) != "`"")
+            throw Error("expected key at offset " pos)
+        key := TgmJsonStr(s, &pos)
+        TgmJsonSkipWs(s, &pos)
+        if (pos > n || SubStr(s, pos, 1) != ":")
+            throw Error("expected ':' at offset " pos)
+        pos++
+        obj[key] := TgmJsonVal(s, &pos)
+        TgmJsonSkipWs(s, &pos)
+        if (pos > n)
+            throw Error("unterminated object")
+        c := SubStr(s, pos, 1)
+        pos++
+        if (c = "}")
+            return obj
+        if (c != ",")
+            throw Error("expected ',' or '}' at offset " (pos - 1))
+    }
+}
+
+TgmJsonArr(s, &pos) {
+    arr := []
+    pos++                       ; consume [
+    n := StrLen(s)
+    TgmJsonSkipWs(s, &pos)
+    if (pos <= n && SubStr(s, pos, 1) = "]") {
+        pos++
+        return arr
+    }
+    Loop {
+        arr.Push(TgmJsonVal(s, &pos))
+        TgmJsonSkipWs(s, &pos)
+        if (pos > n)
+            throw Error("unterminated array")
+        c := SubStr(s, pos, 1)
+        pos++
+        if (c = "]")
+            return arr
+        if (c != ",")
+            throw Error("expected ',' or ']' at offset " (pos - 1))
+    }
+}
+
+TgmJsonSkipWs(s, &pos) {
+    n := StrLen(s)
+    while (pos <= n) {
+        c := SubStr(s, pos, 1)
+        if (c = " " || c = "`t" || c = "`r" || c = "`n")
+            pos++
+        else
+            break
+    }
+}
+
+TgmJsonStr(s, &pos) {
+    pos++                       ; consume the opening quote
+    out := ""
+    n := StrLen(s)
+    Loop {
+        if (pos > n)
+            throw Error("unterminated string")
+        c := SubStr(s, pos, 1)
+        pos++
+        if (c = "`"")
+            return out
+        if (c != "`"") {
+            out .= c
+            continue
+        }
+        if (pos > n)
+            throw Error("unterminated escape")
+        e := SubStr(s, pos, 1)
+        pos++
+        switch e {
+            case "`"":
+                out .= "`""
+            case "\":
+                out .= "\"
+            case "/":
+                out .= "/"
+            case "b":
+                out .= Chr(8)
+            case "f":
+                out .= Chr(12)
+            case "n":
+                out .= "`n"
+            case "r":
+                out .= "`r"
+            case "t":
+                out .= "`t"
+            case "u":
+                if (pos + 3 > n)
+                    throw Error("bad unicode escape")
+                code := Integer("0x" SubStr(s, pos, 4))
+                pos += 4
+                ; surrogate pair -> one code point
+                if (code >= 0xD800 && code <= 0xDBFF && pos + 5 <= n && SubStr(s, pos, 1) = "\" && SubStr(s, pos + 1, 1) = "u") {
+                    lo := Integer("0x" SubStr(s, pos + 2, 4))
+                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                        code := 0x10000 + ((code - 0xD800) << 10) + (lo - 0xDC00)
+                        pos += 6
+                    }
+                }
+                out .= Chr(code)
+            default:
+                throw Error("bad escape character '" e "'")
+        }
+    }
+}
+
+TgmJsonNum(s, &pos) {
+    n := StrLen(s)
+    start := pos
+    if (SubStr(s, pos, 1) = "-")
+        pos++
+    dot := false
+    exp := false
+    while (pos <= n) {
+        c := SubStr(s, pos, 1)
+        ca := Ord(c)
+        if (ca >= 48 && ca <= 57) {
+            pos++
+        } else if (c = "." && !dot) {
+            dot := true
+            pos++
+        } else if ((c = "e" || c = "E") && !exp) {
+            exp := true
+            pos++
+            if (pos <= n && (SubStr(s, pos, 1) = "-" || SubStr(s, pos, 1) = "+"))
+                pos++
+        } else {
+            break
+        }
+    }
+    lit := SubStr(s, start, pos - start)
+    if (lit = "" || lit = "-")
+        throw Error("bad number at offset " start)
+    return (dot || exp) ? Number(lit) : Integer(lit)
+}
+
+; --- key-code translation tables ---
+
+; Virtual-key / CSInputs keyboard code -> AHK key name. Letters and
+; digits are computed; everything else is a table. OEM punctuation
+; follows the US layout (TGMacro records virtual keys, so punctuation
+; names are layout-dependent - documented in docs/USAGE.md).
+TgmVkName(vk) {
+    static m := 0
+    if !IsObject(m) {
+        m := Map(
+            8, "Backspace", 9, "Tab", 12, "Clear", 13, "Enter",
+            19, "Pause", 20, "CapsLock", 27, "Escape", 32, "Space",
+            33, "PgUp", 34, "PgDn", 35, "End", 36, "Home",
+            37, "Left", 38, "Up", 39, "Right", 40, "Down",
+            44, "PrintScreen", 45, "Insert", 46, "Delete",
+            91, "LWin", 92, "RWin", 93, "AppsKey",
+            96, "Numpad0", 97, "Numpad1", 98, "Numpad2", 99, "Numpad3",
+            100, "Numpad4", 101, "Numpad5", 102, "Numpad6", 103, "Numpad7",
+            104, "Numpad8", 105, "Numpad9",
+            106, "NumpadMult", 107, "NumpadAdd", 109, "NumpadSub",
+            110, "NumpadDot", 111, "NumpadDiv",
+            144, "NumLock", 145, "ScrollLock",
+            160, "LShift", 161, "RShift", 162, "LControl", 163, "RControl",
+            164, "LAlt", 165, "RAlt",
+            186, ";", 187, "=", 188, ",", 189, "-", 190, ".", 191, "/",
+            192, "``", 219, "[", 220, "\", 221, "]", 222, "'"
+        )
+        Loop 24
+            m[111 + A_Index] := "F" A_Index    ; 0x70..0x87 = F1..F24
+    }
+    if (vk >= 48 && vk <= 57)
+        return Chr(vk)
+    if (vk >= 65 && vk <= 90)
+        return Chr(vk)
+    if m.Has(vk)
+        return m[vk]
+    return ""
+}
+
+; CSInputs MouseKeys -> AHK mouse button names. The wheel codes can
+; only be SENT (kp:WheelUp etc.), never bound as triggers.
+TgmMouseName(mk) {
+    static m := 0
+    if !IsObject(m) {
+        m := Map(1, "LButton", 4, "RButton", 16, "MButton", 64, "XButton1"
+            , 256, "XButton2", 3931, "WheelUp", 3932, "WheelDown"
+            , 3921, "WheelLeft", 3922, "WheelRight")
+    }
+    if m.Has(mk)
+        return m[mk]
+    return ""
+}
+
+; VK -> AHK modifier symbol when the code IS a modifier (TGMacro's
+; "primary key must be held" gate maps onto hotkey modifiers).
+TgmVkModifier(vk) {
+    static m := 0
+    if !IsObject(m) {
+        m := Map(16, "+", 160, "+", 161, "+", 17, "^", 162, "^", 163, "^"
+            , 18, "!", 164, "!", 165, "!", 91, "#", 92, "#")
+    }
+    if m.Has(vk)
+        return m[vk]
+    return ""
+}
+
+TgmAsText(v) {
+    return IsObject(v) ? "" : "" v
+}
+
+TgmAsBool(v) {
+    return (v = true || v = 1)
+}
+
+; --- file -> normalized records ---
+
+; Read a TGMacro project and normalize BOTH format generations into
+; one internal record shape:
+;   {Name, TrigKind: "keyboard"|"mouse"|"pixel", TrigKey, TrigPrimary,
+;    TrigMethod, Enabled, Pixel: {X,Y,Color,Mode}, Actions: [...]}
+; Each action: {At, KeyMethod, Key, MouseKey, MousePos, MouseRel,
+;               WaitMs, Text}
+TgmParseProject(text) {
+    obj := TgmJsonParse(text)
+    if !IsObject(obj) || !obj.Has("Macros")
+        throw Error("no Macros array found - not a TGMacro project file")
+    macros := obj["Macros"]
+    if !IsObject(macros)
+        throw Error("the Macros member is not an array")
+    res := {Ok: true, FileType: "?", Version: "?", Macros: []}
+    if obj.Has("FileType")
+        res.FileType := TgmAsText(obj["FileType"])
+    if obj.Has("Version")
+        res.Version := TgmAsText(obj["Version"])
+    for , m in macros {
+        if !IsObject(m)
+            continue
+        rec := {Name: "", TrigKind: "keyboard", TrigKey: 0, TrigPrimary: 0
+            , TrigMethod: 0, Enabled: true, Pixel: 0, Actions: []}
+        if (m.Has("MacroName")) {
+            ; ---- v3.x compact format ----
+            rec.Name := TgmAsText(m["MacroName"])
+            tt := m.Has("TriggerType") ? m["TriggerType"] : 0
+            rec.TrigMethod := m.Has("TriggerMethod") ? m["TriggerMethod"] : 0
+            en := m.Has("Enable") ? m["Enable"] : (m.Has("MacroSettings") && IsObject(m["MacroSettings"]) && m["MacroSettings"].Has("Enable") ? m["MacroSettings"]["Enable"] : true)
+            rec.Enabled := TgmAsBool(en)
+            tk := m.Has("TriggerKey") ? m["TriggerKey"] : 0
+            if (tt = 2) {
+                rec.TrigKind := "pixel"
+                rec.Pixel := TgmReadPixel(m)
+            } else if (tt = 0) {
+                rec.TrigKind := "mouse"
+                rec.TrigKey := tk
+            } else {
+                rec.TrigKind := "keyboard"
+                rec.TrigKey := tk
+            }
+            rec.Actions := TgmReadActions(m.Has("Actions") ? m["Actions"] : [], false)
+        } else if (m.Has("Name")) {
+            ; ---- v2.x DataContract format ----
+            rec.Name := TgmAsText(m["Name"])
+            trig := m.Has("Trigger") ? m["Trigger"] : 0
+            tt := (IsObject(trig) && trig.Has("TriggerType")) ? trig["TriggerType"] : 1
+            rec.TrigMethod := (IsObject(trig) && trig.Has("KeyPressMethod")) ? trig["KeyPressMethod"] : 0
+            rec.Enabled := (IsObject(trig) && trig.Has("IsEnable")) ? TgmAsBool(trig["IsEnable"]) : true
+            if (tt = 2) {
+                rec.TrigKind := "pixel"
+                rec.Pixel := TgmReadPixel(trig)
+            } else if (tt = 0) {
+                rec.TrigKind := "mouse"
+                rec.TrigKey := (IsObject(trig) && trig.Has("MouseKey")) ? trig["MouseKey"] : 0
+                rec.TrigPrimary := (IsObject(trig) && trig.Has("MasterKey")) ? trig["MasterKey"] : 0
+            } else {
+                rec.TrigKind := "keyboard"
+                rec.TrigKey := (IsObject(trig) && trig.Has("KeyboardKey")) ? trig["KeyboardKey"] : 0
+                rec.TrigPrimary := (IsObject(trig) && trig.Has("MasterKey")) ? trig["MasterKey"] : 0
+            }
+            rec.Actions := TgmReadActions(m.Has("Actions") ? m["Actions"] : [], true)
+        } else {
+            throw Error("unrecognized macro record (neither MacroName nor Name present)")
+        }
+        res.Macros.Push(rec)
+    }
+    return res
+}
+
+; Pixel trigger fields: v2.x carries PixelPosition {X,Y} and
+; PixelColor {R,G,B} on the Trigger object; the v3.x pixel field
+; names are not publicly documented, so the same names (plus the
+; MousePos alias) are accepted there too.
+TgmReadPixel(src) {
+    px := {X: 0, Y: 0, Color: "000000", Mode: "to"}
+    if !IsObject(src)
+        return px
+    pp := 0
+    if (src.Has("PixelPosition") && IsObject(src["PixelPosition"]))
+        pp := src["PixelPosition"]
+    else if (src.Has("MousePos") && IsObject(src["MousePos"]))
+        pp := src["MousePos"]
+    if IsObject(pp) {
+        if (pp.Has("X"))
+            px.X := Integer(pp["X"])
+        if (pp.Has("Y"))
+            px.Y := Integer(pp["Y"])
+    }
+    pc := 0
+    if (src.Has("PixelColor") && IsObject(src["PixelColor"]))
+        pc := src["PixelColor"]
+    if IsObject(pc) {
+        r := pc.Has("R") ? Integer(pc["R"]) : 0
+        g := pc.Has("G") ? Integer(pc["G"]) : 0
+        b := pc.Has("B") ? Integer(pc["B"]) : 0
+        px.Color := Format("{:02X}{:02X}{:02X}", r & 0xFF, g & 0xFF, b & 0xFF)
+    }
+    if (src.Has("IfMatches"))
+        px.Mode := (src["IfMatches"] = 1) ? "from" : "to"
+    return px
+}
+
+; Action records: v2.x uses KeyboardKeyCode / MouseKeyCode /
+; MousePositioning / WaitFor / Text; v3.x uses Key / KeyMethod (the
+; v3 wait/mouse/text field names are not publicly documented, so the
+; v2 names plus the most plausible compact aliases are accepted).
+TgmReadActions(arr, legacy) {
+    acts := []
+    if !IsObject(arr)
+        return acts
+    for , a in arr {
+        if !IsObject(a)
+            continue
+        at := a.Has("ActionType") ? a["ActionType"] : -1
+        rec := {At: at, KeyMethod: 0, Key: 0, MouseKey: 0, MousePos: 0, MouseRel: false, WaitMs: 0, Text: ""}
+        kmKey := legacy ? "KeyPressMethod" : "KeyMethod"
+        if (a.Has(kmKey))
+            rec.KeyMethod := a[kmKey]
+        if (at = 2) {
+            if (legacy) {
+                rec.Key := a.Has("KeyboardKeyCode") ? a["KeyboardKeyCode"] : 0
+            } else if (a.Has("Key")) {
+                rec.Key := a["Key"]
+            } else if (a.Has("KeyboardKeyCode")) {
+                rec.Key := a["KeyboardKeyCode"]
+            }
+        } else if (at = 1 || at = 0) {
+            if (at = 1) {
+                mk := 0
+                if (legacy) {
+                    mk := a.Has("MouseKeyCode") ? a["MouseKeyCode"] : 0
+                } else if (a.Has("MouseKey")) {
+                    mk := a["MouseKey"]
+                } else if (a.Has("Key")) {
+                    mk := a["Key"]
+                } else if (a.Has("MouseKeyCode")) {
+                    mk := a["MouseKeyCode"]
+                }
+                rec.MouseKey := mk
+            }
+            pp := 0
+            if (a.Has("PixelPosition") && IsObject(a["PixelPosition"]))
+                pp := a["PixelPosition"]
+            else if (a.Has("MousePos") && IsObject(a["MousePos"]))
+                pp := a["MousePos"]
+            if IsObject(pp)
+                rec.MousePos := {X: pp.Has("X") ? Integer(pp["X"]) : 0, Y: pp.Has("Y") ? Integer(pp["Y"]) : 0}
+            mp := a.Has("MousePositioning") ? a["MousePositioning"] : (a.Has("Positioning") ? a["Positioning"] : 0)
+            rec.MouseRel := (mp = 1)   ; 0=Absolute 1=Relative
+        } else if (at = 3) {
+            ms := 0
+            for , k in ["WaitFor", "Wait", "WaitMs", "SleepAmount", "Duration", "Ms"] {
+                if (a.Has(k)) {
+                    ms := a[k]
+                    break
+                }
+            }
+            rec.WaitMs := Integer(ms)
+        } else if (at = 4) {
+            rec.Text := a.Has("Text") ? TgmAsText(a["Text"]) : ""
+        }
+        acts.Push(rec)
+    }
+    return acts
+}
+
+; --- translation ---
+
+; Decide the target form for one normalized macro and build it:
+; a 1:N remap when the actions are pure whole-key presses with no
+; waits under a press/toggle trigger; otherwise a structured token
+; sequence. Pure-press macros under HOLD triggers become repeat-mode
+; macro sequences instead (remaps cannot express hold repetition).
+TgmTranslateRow(m) {
+    row := {Name: m.Name, Kind: "", Trig: "", ModeTxt: "", Seq: "", Steps: ""
+        , Notes: "", Enabled: m.Enabled, CanImport: true, Conflict: ""}
+    if (m.TrigKind = "pixel") {
+        row.Kind := "pixel-macro"
+        row.Trig := "px:" m.Pixel.X "," m.Pixel.Y "," m.Pixel.Color "," m.Pixel.Mode
+        row.ModeTxt := "pixel watch"
+        if (m.Actions.Length = 0) {
+            row.CanImport := false
+            row.Notes := "macro has no actions"
+            return row
+        }
+        if (m.Enabled) {
+            row.Seq := TgmBuildSeq(m, true)
+            row.Notes := "fires once per color transition (TGMacro replays while the color matches)"
+        } else {
+            ; a disabled source must not arm a live watcher: the px:
+            ; token is dropped and the note explains it
+            row.Seq := TgmBuildSeq(m, false)
+            row.Notes := "imported without the pixel trigger (source macro was disabled)"
+        }
+        row.Steps := TgmStepsText(m)
+        return row
+    }
+    kname := (m.TrigKind = "mouse") ? TgmMouseName(m.TrigKey) : TgmVkName(m.TrigKey)
+    if (kname = "") {
+        row.CanImport := false
+        row.Notes := "unrecognized trigger code " m.TrigKey
+        return row
+    }
+    modSym := TgmVkModifier(m.TrigPrimary)
+    if (modSym = "" && m.TrigPrimary != 0) {
+        pn := TgmVkName(m.TrigPrimary)
+        row.Notes .= "trigger chord '" (pn = "" ? m.TrigPrimary : pn) "+key' approximated (secondary key only); "
+    }
+    row.Trig := modSym kname
+    if (m.TrigMethod = 1) {
+        row.ModeTxt := "repeat while held"
+    } else if (m.TrigMethod = 2) {
+        row.ModeTxt := "press (source: toggle)"
+        row.Notes .= "toggle trigger imported as press; "
+    } else {
+        row.ModeTxt := "press"
+    }
+    if (m.Actions.Length = 0) {
+        row.CanImport := false
+        row.Notes .= "macro has no actions"
+        return row
+    }
+    if (TgmIsPurePress(m) && m.TrigMethod != 1) {
+        row.Kind := "remap"
+        row.Seq := TgmRemapAction(m)
+        if (row.Seq = "") {
+            row.CanImport := false
+            row.Notes .= "actions contain unrecognized key codes"
+            return row
+        }
+    } else {
+        row.Kind := "macro"
+        row.Seq := TgmBuildSeq(m, false)
+    }
+    row.Steps := TgmStepsText(m)
+    return row
+}
+
+; 1:N remap condition: every action is a keyboard key PRESS (whole
+; key: down+up) with no waits, no mouse and no text steps.
+TgmIsPurePress(m) {
+    for , a in m.Actions {
+        if (a.At != 2 || a.KeyMethod != 0)
+            return false
+    }
+    return true
+}
+
+; Concatenated output keys: single characters as-is, multi-character
+; names braced (BuildKeyOutput sends the result key by key).
+TgmRemapAction(m) {
+    out := ""
+    for , a in m.Actions {
+        kname := TgmVkName(a.Key)
+        if (kname = "")
+            continue
+        out .= (StrLen(kname) = 1) ? kname : "{" kname "}"
+    }
+    return out
+}
+
+; Structured token sequence mirroring the recorded actions exactly.
+; Header: trg:repeat for Hold triggers; px:... for pixel triggers.
+TgmBuildSeq(m, isPixel) {
+    toks := []
+    if (isPixel)
+        toks.Push("px:" m.Pixel.X "," m.Pixel.Y "," m.Pixel.Color "," m.Pixel.Mode)
+    if (m.TrigMethod = 1 && !isPixel)
+        toks.Push("trg:repeat")
+    for , a in m.Actions {
+        if (a.At = 2) {
+            kname := TgmVkName(a.Key)
+            if (kname = "")
+                continue
+            if (a.KeyMethod = 1)
+                toks.Push("kd:" kname)
+            else if (a.KeyMethod = 2)
+                toks.Push("ku:" kname)
+            else
+                toks.Push("kp:" kname)
+        } else if (a.At = 3) {
+            toks.Push("w:" a.WaitMs)
+        } else if (a.At = 0) {
+            if (a.MousePos != 0)
+                toks.Push("mm:" a.MousePos.X "," a.MousePos.Y "," (a.MouseRel ? "rel" : "abs"))
+        } else if (a.At = 1) {
+            if (a.MousePos != 0)
+                toks.Push("mm:" a.MousePos.X "," a.MousePos.Y "," (a.MouseRel ? "rel" : "abs"))
+            mname := TgmMouseName(a.MouseKey)
+            if (mname = "")
+                continue
+            if (a.KeyMethod = 1)
+                toks.Push("kd:" mname)
+            else if (a.KeyMethod = 2)
+                toks.Push("ku:" mname)
+            else
+                toks.Push("kp:" mname)
+        } else if (a.At = 4) {
+            ; literal text: {Text} mode keeps special characters
+            ; uninterpreted; a literal | is stored as {PIPE}
+            toks.Push("snd:{Text}" StrReplace(a.Text, "|", "{PIPE}"))
+        }
+    }
+    seq := ""
+    for , t in toks
+        seq .= (seq = "" ? "" : "|") t
+    return seq
+}
+
+; Human-readable action list for the results window.
+TgmStepsText(m) {
+    parts := []
+    for , a in m.Actions {
+        if (a.At = 2) {
+            kn := TgmVkName(a.Key)
+            if (kn = "")
+                parts.Push("key " a.Key "?")
+            else if (a.KeyMethod = 1)
+                parts.Push(kn " down")
+            else if (a.KeyMethod = 2)
+                parts.Push(kn " up")
+            else
+                parts.Push("press " kn)
+        } else if (a.At = 3) {
+            parts.Push("wait " a.WaitMs "ms")
+        } else if (a.At = 0) {
+            if (a.MousePos != 0)
+                parts.Push("move " a.MousePos.X "," a.MousePos.Y (a.MouseRel ? " rel" : " abs"))
+            else
+                parts.Push("mouse move")
+        } else if (a.At = 1) {
+            if (a.MousePos != 0)
+                parts.Push("move " a.MousePos.X "," a.MousePos.Y (a.MouseRel ? " rel" : " abs"))
+            mn := TgmMouseName(a.MouseKey)
+            mtxt := (mn = "") ? "mouse " a.MouseKey "?" : mn
+            parts.Push(mtxt . (a.KeyMethod = 1 ? " down" : (a.KeyMethod = 2 ? " up" : " press")))
+        } else if (a.At = 4) {
+            parts.Push("text " Chr(34) a.Text Chr(34))
+        } else {
+            parts.Push("unknown action " a.At)
+        }
+    }
+    out := ""
+    for , p in parts
+        out .= (out = "" ? "" : "; ") p
+    return out
+}
+
+; Trigger conflict check against the CURRENT profile: a shared
+; trigger imports the binding DISABLED (the later binding would
+; otherwise silently win).
+TgmConflictCheck(row) {
+    if (!row.CanImport || row.Kind = "pixel-macro")
+        return
+    norm := NormalizeKey(row.Trig)
+    if (norm = "")
+        return
+    for id, b in ActiveProfileMap() {
+        if (b["Key"] = norm && b["Enabled"]) {
+            row.Conflict := "trigger already bound ('" b["Key"] "')"
+            return
+        }
+    }
+}
+
+; ---- Tab 8 handlers: TGM import ----
+
+TgmSelectFile(*) {
+    if (App.TgmBusy)
+        return
+    file := FileSelect(3, , "Select a TGMacro project file", "TGMacro Projects (*.tgmacroproj; *.tgm; *.json; *.txt)")
+    if (file = "")
+        return
+    App.Ui["TgmPath"].Text := file
+    TgmRunImport(file)
+}
+
+TgmSpinTick(*) {
+    frames := ["|", "/", "-", "\"]
+    App.TgmSpin := Mod(App.TgmSpin + 1, 4)
+    try App.TgmSpinLbl.Text := "Interpreting " frames[App.TgmSpin + 1] "  " App.TgmDone "/" App.TgmTotal
+}
+
+TgmRunImport(file) {
+    App.TgmBusy := true
+    ; Loading animation: a modeless spinner window. The timer only
+    ; fires while the import thread sleeps between macros, so the
+    ; interpreter yields per macro to keep it spinning.
+    spin := Gui("-MinimizeBox +OwnDialogs", App.Name " - TGM import")
+    spin.BackColor := App.Theme["Background"]
+    ThemedFont(spin, "s10 c" App.Theme["Text"])
+    lbl := spin.Add("Text", "x24 y20 w300 h24", "Interpreting |")
+    App.TgmSpinLbl := lbl
+    App.TgmSpin := 0
+    App.TgmDone := 0
+    App.TgmTotal := 0
+    SetTimer(TgmSpinTick, 90)
+    spin.Show("w340 h68")
+    ok := false
+    parsed := 0
+    rows := []
+    brief := ""
+    errTxt := ""
+    try {
+        text := FileRead(file, "UTF-8")
+        parsed := TgmParseProject(text)
+        App.TgmTotal := parsed.Macros.Length
+        Sleep(120)
+        rows := []
+        for i, m in parsed.Macros {
+            row := TgmTranslateRow(m)
+            TgmConflictCheck(row)
+            rows.Push(row)
+            App.TgmDone := i
+            if (i <= 80)
+                Sleep(15)      ; let the spinner tick
+        }
+        nRemap := 0
+        nMacro := 0
+        nPixel := 0
+        nDead := 0
+        nEn := 0
+        for , row in rows {
+            if (row.Kind = "remap")
+                nRemap++
+            else if (row.Kind = "macro")
+                nMacro++
+            else if (row.Kind = "pixel-macro")
+                nPixel++
+            else
+                nDead++
+            if (row.Enabled)
+                nEn++
+        }
+        brief := "TGMacro project: " parsed.FileType "`n"
+        brief .= "TGMacro version: " parsed.Version "`n"
+        brief .= "Macros: " rows.Length " (enabled " nEn ", disabled " (rows.Length - nEn) ")`n"
+        brief .= "Translated: " nRemap " 1:N remap(s), " nMacro " macro sequence(s), " nPixel " pixel-triggered, " nDead " untranslatable"
+        ok := true
+    } catch as Err {
+        errTxt := Err.Message
+    }
+    SetTimer(TgmSpinTick, 0)
+    try spin.Destroy()
+    App.TgmBusy := false
+    App.TgmFile := file
+    App.TgmParsed := parsed
+    App.TgmBriefTxt := brief
+    if (App.Ui.Has("TgmBrief"))
+        App.Ui["TgmBrief"].Text := ok ? brief "`n`nFile: " file : "Import failed: " errTxt "`n`nFile: " file
+    if !ok {
+        App.TgmRows := []
+        MsgBox("Could not interpret the file:`n" errTxt, App.Name, "Icon!")
+        return
+    }
+    App.TgmRows := rows
+    TgmShowResults()
+}
+
+TgmReviewResults(*) {
+    if (App.TgmRows.Length = 0) {
+        SetStatus("No TGM import has run yet")
+        return
+    }
+    TgmShowResults()
+}
+
+; Results window: inspect every translated macro, uncheck the ones
+; to skip, then import the checked rows into the CURRENT profile.
+TgmShowResults() {
+    TgmResClose()               ; single instance
+    g := Gui("-MaximizeBox +OwnDialogs", App.Name " - TGM import results")
+    App.TgmResGui := g
+    g.BackColor := App.Theme["Background"]
+    ThemedFont(g, "s10 c" App.Theme["Text"])
+    g.Add("Text", "x12 y10 w856 h64 -Wrap", App.TgmBriefTxt)
+    lv := g.Add("ListView", "x12 y82 w856 h264 Checked NoSortHdr +Background" App.Theme["Background"]
+        , ["Use", "Name", "Trigger", "Import as", "Steps", "Notes"])
+    lv.ModifyCol(1, 46)
+    lv.ModifyCol(2, 140)
+    lv.ModifyCol(3, 120)
+    lv.ModifyCol(4, 130)
+    lv.ModifyCol(5, 210)
+    lv.ModifyCol(6, 180)
+    for , row in App.TgmRows
+        lv.Add(, "", row.Name, row.Trig, (row.CanImport ? row.Kind : "-"), row.Steps
+            , (row.Conflict != "" ? row.Conflict : row.Notes))
+    Loop App.TgmRows.Length {
+        if (App.TgmRows[A_Index].CanImport)
+            lv.Modify(A_Index, "Check")
+    }
+    lv.OnEvent("DoubleClick", TgmResDetail)
+    App.TgmResLV := lv
+    g.Add("Text", "x12 y354 w856 h20", "Sequence preview (double-click a row):")
+    App.TgmResDetail := g.Add("Edit", "x12 y376 w856 h96 ReadOnly Multi -Wrap c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    pb := g.Add("Button", "x648 y482 w110 h30 Default" BtnBg(), "Proceed")
+    pb.OnEvent("Click", TgmResProceed)
+    cb := g.Add("Button", "x768 y482 w100 h30" BtnBg(), "Cancel")
+    cb.OnEvent("Click", TgmResCancel)
+    g.OnEvent("Close", TgmResCancel)
+    g.Show("w880 h522")
+}
+
+TgmResDetail(lv, row, *) {
+    if (row < 1 || row > App.TgmRows.Length)
+        return
+    r := App.TgmRows[row]
+    txt := r.Name "  [" (r.CanImport ? r.Kind : "cannot import") "]`n"
+    txt .= "Trigger: " (r.Trig = "" ? "-" : r.Trig) "   Mode: " r.ModeTxt "`n"
+    txt .= "Sequence: " r.Seq
+    if (r.Conflict != "")
+        txt .= "`nConflict: " r.Conflict
+    if (r.Notes != "")
+        txt .= "`nNotes: " r.Notes
+    try App.TgmResDetail.Text := txt
+}
+
+TgmResCancel(*) {
+    TgmResClose()
+}
+
+TgmResClose() {
+    if IsObject(App.TgmResGui) {
+        try App.TgmResGui.Destroy()
+        App.TgmResGui := 0
+        App.TgmResLV := 0
+        App.TgmResDetail := 0
+    }
+}
+
+TgmResProceed(*) {
+    if !IsObject(App.TgmResGui)
+        return
+    lv := App.TgmResLV
+    picks := []
+    r := 0
+    Loop {
+        r := lv.GetNext(r, "Checked")
+        if (r = 0)
+            break
+        if (r <= App.TgmRows.Length && App.TgmRows[r].CanImport)
+            picks.Push(App.TgmRows[r])
+    }
+    if (picks.Length = 0) {
+        MsgBox("No importable macro is checked.", App.Name, "Icon!")
+        return
+    }
+    TgmResClose()
+    PushUndo()
+    added := 0
+    for , row in picks {
+        mname := row.Name != "" ? row.Name : "TGM macro"
+        if (row.Kind != "remap") {
+            base := mname
+            n := 1
+            while App.MacroLib.Has(mname) {
+                n++
+                mname := base " (TGM " n ")"
+            }
+            App.MacroLib[mname] := row.Seq
+        }
+        if (row.Kind = "remap" || row.Kind = "macro") {
+            act := (row.Kind = "macro") ? "macro:" mname : row.Seq
+            RegHotkey("key", row.Trig, "", act, row.Enabled && row.Conflict = "")
+        }
+        added++
+    }
+    UnregisterAllHotkeys()      ; imported bindings must activate (same flow as profile import)
+    RegisterAllHotkeys()
+    RefreshGuiData()
+    SetDirty()
+    SetStatus("TGM import: " added " macro(s) imported into profile '" App.ActiveProfile "'")
 }
 
 ; =============================================================
@@ -2344,7 +3254,7 @@ BuildMainGui() {
 
     ; ---- tabs ----
     tabs := g.Add("Tab3", "x" contentX " y" contentY " w" contentW " h" tabH " AltSubmit c" App.Theme["Text"]
-        , ["Command Mapper", "Key Remapper", "Hotstrings", "Macros", "Profiles", "Settings", "Usage Guide"])
+        , ["Command Mapper", "Key Remapper", "Hotstrings", "Macros", "Profiles", "Settings", "Usage Guide", "TGM import"])
     App.Ui["Tab"] := tabs
     RememberTabBase("Top", tabs)
     tabs.OnEvent("Change", TabCh)
@@ -2507,7 +3417,7 @@ BuildMainGui() {
     ; the fixed page box
     guide.UseTab(1)
     App.CurTab := "Guide"
-    App.Ui["GuideTxts"].Push(g.Add("Text", XC(10) YC(10) " w" gw " h" (tabH - 76) " " TransOpt() " -Wrap", "GETTING STARTED`n- ZxCMC maps keys to commands and other keys, manages macros, hotstrings, pixel triggers and profiles.`n- Everything lives in keybinds.cfg next to this script`n- Use Save to write it, Load to re-read it, and profile Save/Import for variants.`n`nQUICK START`n- Press + Add Binding, pick a trigger type, enter the action, Save`n- F1 shows/hides this window at any time (you can even rebind F1 itself)`n- Everything is reachable from the tray menu too`n`nTHE FOUR CONCEPTS`n- BINDINGS: a trigger (hotkey, hotstring or pixel) fires an action`n- MACROS: reusable Send sequences, built action-by-action in the Builder`n- PROFILES: independent sets of bindings, macros and settings`n- TRIGGERS: what makes something fire - key press, typed text, or a pixel turning a color`n`nWHERE THINGS LIVE`n- Command Mapper tab: hotkey/hotstring/pixel -> command bindings`n- Key Remapper tab: hotkey -> key/macro output bindings`n- Hotstrings tab: typed-text triggers and their replacements`n- Macros tab: the macro library (New..., Edit..., Builder...)`n- Profiles tab: save/switch/clone/import/export profiles"))
+    App.Ui["GuideTxts"].Push(g.Add("Text", XC(10) YC(10) " w" gw " h" (tabH - 76) " " TransOpt() " -Wrap", "GETTING STARTED`n- ZxCMC maps keys to commands and other keys, manages macros, hotstrings, pixel triggers and profiles.`n- Everything lives in keybinds.cfg next to this script`n- Use Save to write it, Load to re-read it, and profile Save/Import for variants.`n`nQUICK START`n- Press + Add Binding, pick a trigger type, enter the action, Save`n- F1 shows/hides this window at any time (you can even rebind F1 itself)`n- Everything is reachable from the tray menu too`n`nTHE FOUR CONCEPTS`n- BINDINGS: a trigger (hotkey, hotstring or pixel) fires an action`n- MACROS: reusable Send sequences, built action-by-action in the Builder`n- PROFILES: independent sets of bindings, macros and settings`n- TRIGGERS: what makes something fire - key press, typed text, or a pixel turning a color`n`nWHERE THINGS LIVE`n- Command Mapper tab: hotkey/hotstring/pixel -> command bindings`n- Key Remapper tab: hotkey -> key/macro output bindings`n- Hotstrings tab: typed-text triggers and their replacements`n- Macros tab: the macro library (New..., Edit..., Builder...)`n- Profiles tab: save/switch/clone/import/export profiles`n- TGM import tab: translate TGMacro project files (.tgmacroproj / .tgm) into remaps and macros"))
     guide.UseTab(2)
     App.CurTab := "Guide"
     App.Ui["GuideTxts"].Push(g.Add("Text", XC(10) YC(10) " w" gw " h" (tabH - 76) " " TransOpt() " -Wrap", "KEY SYNTAX`n- AHK symbols: # = Win, ^ = Ctrl, ! = Alt, + = Shift (example: #^G = Win+Ctrl+G)`n- Text syntax also accepted: WIN+CTRL+ALT+G, with or without plus signs`n- Single characters written as-is: A-Z, 0-9`n`nKEY NAMES`n- Multi-character keys use their full names: Escape, Tab, Enter, Space, Backspace, Delete, Insert, Home, End, PgUp, PgDn, arrows, F1-F24`n- Numpad: Numpad0-9, NumpadEnter, NumpadAdd/Sub/Mult/Div/Dot, NumpadIns/Del/Up/Down/Left/Right/Home/End/PgUp/PgDn`n- System: AppsKey, PrintScreen, Pause, ScrollLock, CapsLock`n- Mouse: LButton, RButton, MButton, XButton1, XButton2`n- Media/Internet: Media_Play_Pause, Media_Next/Prev/Stop, Volume_Mute/Up/Down, Browser_Back/Forward/Refresh/Stop/Search/Favorites/Home`n`nREMAP OUTPUTS`n- Single key: G, !F4, ^c`n- Repeat form: !Tab 2 holds Alt and presses Tab twice`n- Macro string: sent as-is, e.g. {Enter}{Enter}abc`n`nWINDOW SCOPES`n- Append [wintitle] to scope a binding to one program: #Z[ahk_exe chrome.exe];start chrome`n- Works for hotkey AND hotstring triggers`n- The binding only fires while that window is active`n`nCONFIG GRAMMAR`n- key;action  - one binding per line`n- *key;action  - the * prefix saves the binding DISABLED`n- A line of 3+ dashes separates command from key-remap sections`n- [Profile:Name] starts a new profile; [Macros] is the legacy global-macro section (read into Default)`n- macro:Name;sequence and set:Key;Value lines store per-profile macros/settings`n- {SEMICOLON} escapes a literal semicolon inside an action"))
@@ -2575,6 +3485,21 @@ BuildMainGui() {
     App.Ui["EmptyMac"] := g.Add("Text", XC(10) YC(82 + (lvH // 2) - 11) " w" inW " h22 c" App.Theme["Hint"] " " TransOpt() " Center"
         , "No macros yet - press Builder...")
     App.Ui["EmptyMac"].Visible := false
+    tabs.UseTab()
+    App.CurTab := "Top"
+
+    ; -- Tab 8: TGM import (TGMacro project interpreter) --
+    tabs.UseTab(8)
+    App.CurTab := "Top"
+    g.Add("Text", XC(10) YC(16) " w" inW " h44 " TransOpt() " -Wrap"
+        , "Imports TGMacro project files (.tgmacroproj / .tgm). Pure key-press macros become 1:N remaps,`nthe rest become structured macro sequences; triggers, waits, mouse moves and text are mirrored.")
+    App.Ui["TgmFileBtn"] := g.Add("Button", XC(10) YC(70) " w190 h28" BtnBg(), "Select TGMacro file...")
+    App.Ui["TgmFileBtn"].OnEvent("Click", TgmSelectFile)
+    App.Ui["TgmReviewBtn"] := g.Add("Button", XC(210) YC(70) " w140 h28" BtnBg(), "Review results...")
+    App.Ui["TgmReviewBtn"].OnEvent("Click", TgmReviewResults)
+    App.Ui["TgmPath"] := g.Add("Edit", XC(360) YC(73) " w" (inW - 370) " h22 ReadOnly c" App.Theme["Text"] " +Background" App.Theme["Control"], "")
+    App.Ui["TgmBrief"] := g.Add("Edit", XC(10) YC(112) " w" inW " h" (lvH - 122) " ReadOnly Multi -Wrap c" App.Theme["Text"] " +Background" App.Theme["Background"]
+        , "No TGMacro file imported yet.`n`n1. Select a TGMacro project file (.tgmacroproj / .tgm)`n2. The briefing shows what the file contains`n3. The results window lists every macro - uncheck what to skip, then Proceed imports into the CURRENT profile")
     tabs.UseTab()
     App.CurTab := "Top"
 

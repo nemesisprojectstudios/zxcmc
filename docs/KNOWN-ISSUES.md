@@ -2,8 +2,9 @@
 
 This file tracks defects found by reading the ZxCMC source (`zxcmc.ahk` and
 its `.ks` twin) and their status. Most issues from the first review were
-**fixed on the `Experimental` branch**; line references below point at the
-branch, not at `master`.
+**fixed on the `Experimental` branch**, which has since been merged into
+`master`; line references below may still point at the original branch
+review.
 
 ## Open
 
@@ -54,6 +55,7 @@ until then.
 | [10](#10-undo-did-not-cover-profile-settings-fixed) | Undo did not cover profile settings | Covered by the same snapshot redesign as #2 |
 | [11](#11-phantom-empty-profiles-from-a-stale-activeprofile-fixed) | Phantom empty profiles from a stale `ActiveProfile` | Stale active profile is kept for the session but marked phantom; empty phantoms are never written back on save |
 | [12](#12-config-problems-are-not-reported-when-started-hidden-fixed) | Config problems were not reported when started hidden | When the report dialog cannot be shown, a tray tip with the rejected-line count is raised; detail stays in `error.log` |
+| [13](#13-macro-outputs-on-hotstringpixel-triggered-bindings-did-not-replay-fixed) | `macro:` outputs on hotstring/pixel-triggered bindings did not replay | The command dispatcher routes `macro:` payloads through the key path |
 
 ### 1. Editing a pixel binding destroys its trigger (FIXED)
 
@@ -121,3 +123,14 @@ to the file on save.
 When the load report cannot be shown because the window is hidden
 (`--silent` / start-hidden), ZxCMC now raises a tray notification with the
 number of rejected lines; the per-line detail remains in `error.log`.
+
+
+### 13. `macro:` outputs on hotstring/pixel-triggered bindings did not replay (FIXED)
+
+Hotstring and pixel triggers are stored as command bindings, and the command
+dispatcher did not resolve `macro:Name` outputs - after a reload such
+bindings ran `macro:Name` as a shell command instead of replaying the macro
+(a session worked only because the editor had saved them as remaps). The
+command dispatcher now routes `macro:` payloads through the key path, so
+hotstring/pixel bindings reference macro-library entries reliably. Found
+while building the TGM import feature (pixel-triggered TGMacro macros).
