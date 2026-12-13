@@ -1781,12 +1781,29 @@ PolkitAgentRunning() {
 #endif
 }
 
-; True when this process has a controlling terminal on stdin - then
-; Keysharp's pkttyagent fallback can take the password in the CLI
-; (user report v0.2.4: that is why terminal launches work).
+; True when this process has a controlling terminal - then Keysharp's
+; pkttyagent fallback can take the password in the CLI (user report
+; v0.2.4: that is why terminal launches work).
+; * v0.2.6: reads /proc/self/stat field 7 (tty_nr; 0 = no controlling
+;   terminal). The old "test -t 0" probe never worked: it ran through
+;   RunCapture's broken quoting AND it asked about the CHILD's stdin
+;   (not this process's terminal), so terminal launches were never
+;   detected and case 3 always failed (user report). Reading /proc
+;   needs no shell, no child and no stdin. The comm field may contain
+;   spaces/parentheses, so parsing starts after the LAST ')' - the
+;   fields then are state, ppid, pgrp, session, tty_nr.
 HasControllingTerminal() {
 #if LINUX
-    return (RunCapture("test -t 0 && echo tty") != "")
+    try {
+        s := FileRead("/proc/self/stat", "UTF-8")
+        p := InStr(s, ")")
+        if !p
+            return false
+        f := StrSplit(SubStr(s, p + 2), " ")
+        return (f.Length >= 5 && f[5] != "0")
+    } catch {
+        return false
+    }
 #else
     return false
 #endif
@@ -1794,17 +1811,42 @@ HasControllingTerminal() {
 
 ; Run a shell command and capture stdout (Linux diagnostics probes).
 ; Returns "" on any failure - probes must never throw nor block.
+; * v0.2.6: the command is written to a temporary script file that is
+;   run via /bin/sh <script>. Keysharp's Run does NOT hand the target
+;   to a shell: it splits the executable at the first space and lets
+;   .NET's Unix argument tokenizer split the rest - which honors
+;   DOUBLE quotes only, never single quotes. The old
+;   "/bin/sh -c '<cmd> > <file>'" form therefore arrived as separate
+;   argv words ("-c", "'<first token>", "<second token>", ...); sh
+;   parsed the fragment "'<first token>" (unterminated quote -> EOF
+;   error) and used the NEXT word as its $0 - which is exactly the
+;   user-visible "5: -c: line 1: unexpected EOF", "3: -c: ..." and
+;   "-t: -c: ..." noise from the timeout-5/timeout-3/test -t probes.
+;   A script file carries quotes and redirects verbatim: nothing in
+;   the Run target needs parsing beyond one space-free path.
 RunCapture(cmd) {
 #if LINUX
     out := ""
+    sf := ""
+    of := ""
     try {
-        f := A_Temp "/zxcmc_probe_" A_TickCount ".txt"
-        RunWait("/bin/sh -c '" cmd " > " f " 2>/dev/null'", , "Hide")
-        out := FileRead(f, "UTF-8")
-        try FileDelete(f)
+        static seq := 0
+        seq++
+        tag := A_TickCount "_" seq
+        sf := A_Temp "/zxcmc_probe_" tag ".sh"
+        of := A_Temp "/zxcmc_probe_" tag ".txt"
+        f := FileOpen(sf, "w")
+        f.Write(cmd " > '" of "' 2>/dev/null`n")
+        f.Close()
+        RunWait('/bin/sh "' sf '"', , "Hide")
+        out := FileRead(of, "UTF-8")
     } catch {
         out := ""
     }
+    if (sf != "")
+        try FileDelete(sf)
+    if (of != "")
+        try FileDelete(of)
     return out
 #else
     return ""
@@ -2412,7 +2454,7 @@ RegisterAppHotkeys() {
 ; source for the Settings rows, the dispatcher and the docs.
 UiKeyFuncs() {
     ; per entry: setting name, long caption (status messages), short
-    ; caption (Settings-tab label - must fit the 155px right column)
+    ; caption (Settings-tab label - must fit the 195px label column)
     return [
         ["UiKeySuspend", "Suspend / unsuspend triggers", "Suspend / unsuspend"],
         ["UiKeyHideShow", "Hide / show the main window", "Hide / show window"],
@@ -2439,14 +2481,14 @@ UiKeyCaption(setting) {
     return setting
 }
 
-; One Settings row (right column of the Settings tab): short
-; caption + hotkey Edit (applies live on change) + Clear button.
-; Called from BuildMainGui (Settings tab).
+; One Settings row (single column of the Settings tab, v0.2.6):
+; short caption + hotkey Edit (applies live on change) + Clear
+; button. Called from BuildMainGui (Settings tab).
 UiKeySettingsRow(g, setting, row) {
-    g.Add("Text", XC(360) YC(row) " w155 h24 " TransOpt() "", UiKeyShort(setting))
-    App.Ui[setting] := g.Add("Edit", XC(520) YC(row + 2) " w110 h22 " EditColors(), App.Settings[setting])
+    g.Add("Text", XC(10) YC(row) " w195 h24 " TransOpt() "", UiKeyShort(setting))
+    App.Ui[setting] := g.Add("Edit", XC(210) YC(row + 2) " w110 h22 " EditColors(), App.Settings[setting])
     App.Ui[setting].OnEvent("Change", OnUiKeyChanged)
-    App.Ui[setting "Clr"] := g.Add("Button", XC(636) YC(row) " w66 h28" BtnBg(), "Clear")
+    App.Ui[setting "Clr"] := g.Add("Button", XC(326) YC(row) " w66 h28" BtnBg(), "Clear")
     App.Ui[setting "Clr"].OnEvent("Click", OnUiKeyClear)
 }
 
@@ -3885,7 +3927,15 @@ BuildMainGui() {
     if (contentY + tabH + 6 + 24 + marginY != Consts.WinH)
         LogError("layout drift: WinH " (contentY + tabH + 6 + 24 + marginY) " != Consts.WinH " Consts.WinH)
 
-    g := Gui("Resize MinSize800x600 +OwnDialogs", App.Title)
+    ; * AutoScroll (v0.2.6, user request): Keysharp has no per-tab
+    ;   scroll container, so the whole window content becomes
+    ;   scrollable when it exceeds the client area. With everything
+    ;   fitting the design height nothing changes visually; on
+    ;   shorter windows (InitialWinSize clamp) the fixed-height
+    ;   Settings stack scrolls instead of being clipped. Must be set
+    ;   at construction - the runtime wraps the content layout in a
+    ;   Scrollable container here, before any control is added.
+    g := Gui("Resize MinSize800x600 AutoScroll +OwnDialogs", App.Title)
     App.MainGui := g
     g.MarginX := marginX
     g.MarginY := marginY
@@ -4016,47 +4066,48 @@ BuildMainGui() {
     App.Ui["PRenameBtn"].OnEvent("Click", ProfileRename)
 
     ; -- Tab 6: Settings --
-    ; * Two-column layout: eleven general rows on the left, the
-    ;   UI-function keybinds on the right. The old single-column
-    ;   stack ran 17 rows x 44px (750px+ inside the 820px tab) - on
-    ;   short screens InitialWinSize clamps the window below the tab
-    ;   height and everything after "advanced mode" was clipped into
-    ;   nothingness (user report). Two columns cap the stack at
-    ;   474px, which fits even the 600px minimum window.
+    ; * ONE column (v0.2.6 redesign, user request): every setting is a
+    ;   single label + control row in one left-aligned stack - no
+    ;   second column, no resize-time x anchoring (the v0.2.2
+    ;   right-border anchoring shifted every control by tabW - 726
+    ;   whenever the window was not exactly the 900px design width,
+    ;   e.g. under tiling WMs or a maximized start, which moved them
+    ;   clean off the tab - the "buttons/toggles/edit fields
+    ;   disappeared" report). The stack runs ~770px inside the 820px
+    ;   tab; on shorter windows the new "AutoScroll" gui option makes
+    ;   the window content scroll instead of clipping, so no element
+    ;   can ever overflow out of reach.
     tabs.UseTab(6)
     App.CurTab := "Top"
-    ; --- left column: general settings (labels stay at x10, controls
-    ;     at x245; GuiSize anchors the control column to the right
-    ;     border on resize) ---
     row1 := 10
-    g.Add("Text", XC(10) YC(row1) " w230 h24 " TransOpt() "", "Repeat outputs while held")
-    App.Ui["RepeatBtn"] := g.Add("Button", XC(245) YC(row1 - 2) " w100 h28" BtnBg()
+    g.Add("Text", XC(10) YC(row1) " w195 h24 " TransOpt() "", "Repeat outputs while held")
+    App.Ui["RepeatBtn"] := g.Add("Button", XC(210) YC(row1 - 2) " w100 h28" BtnBg()
         , App.Settings["DoRepeatOutputs"] ? "Disable" : "Enable")   ; caption via Add text, later via .Text only (BUG-02)
     App.Ui["RepeatBtn"].OnEvent("Click", ToggleRepeat)
 
     row2 := row1 + rowH
-    g.Add("Text", XC(10) YC(row2) " w230 h24 " TransOpt() "", "Repeat buffer (ms)")
+    g.Add("Text", XC(10) YC(row2) " w195 h24 " TransOpt() "", "Repeat buffer (ms)")
     ; * plain Edits instead of UpDowns: Keysharp's standalone
     ;   NumericUpDown rendered as a bare number plus tiny spin arrows
     ;   on GTK (user report). An Edit looks identical on both
     ;   runtimes; the Change handler clamps out-of-range/garbage
     ;   input (SafeInt), which the UpDown range check did anyway.
-    App.Ui["RepeatBuf"] := g.Add("Edit", XC(245) YC(row2 + 2) " w100 h22 " EditColors(), App.Settings["RepeatBuffer"])
+    App.Ui["RepeatBuf"] := g.Add("Edit", XC(210) YC(row2 + 2) " w100 h22 " EditColors(), App.Settings["RepeatBuffer"])
     App.Ui["RepeatBuf"].OnEvent("Change", OnRepeatBufChange)
 
     row3 := row2 + rowH
-    g.Add("Text", XC(10) YC(row3) " w230 h24 " TransOpt() "", "Repeat delay (ms)")
-    App.Ui["RepeatDelay"] := g.Add("Edit", XC(245) YC(row3 + 2) " w100 h22 " EditColors(), App.Settings["RepeatDelay"])
+    g.Add("Text", XC(10) YC(row3) " w195 h24 " TransOpt() "", "Repeat delay (ms)")
+    App.Ui["RepeatDelay"] := g.Add("Edit", XC(210) YC(row3 + 2) " w100 h22 " EditColors(), App.Settings["RepeatDelay"])
     App.Ui["RepeatDelay"].OnEvent("Change", OnRepeatDelayChange)
 
     row4 := row3 + rowH
-    g.Add("Text", XC(10) YC(row4) " w230 h24 " TransOpt() "", "Run at startup")
-    App.Ui["StartupBtn"] := g.Add("Button", XC(245) YC(row4 - 2) " w100 h28" BtnBg()
+    g.Add("Text", XC(10) YC(row4) " w195 h24 " TransOpt() "", "Run at startup")
+    App.Ui["StartupBtn"] := g.Add("Button", XC(210) YC(row4 - 2) " w100 h28" BtnBg()
         , App.Settings["DoStartup"] ? "Disable" : "Enable")
     App.Ui["StartupBtn"].OnEvent("Click", ToggleStartup)
 
     row5 := row4 + rowH
-    g.Add("Text", XC(10) YC(row5) " w230 h24 " TransOpt() "", "Shell for & commands")
+    g.Add("Text", XC(10) YC(row5) " w195 h24 " TransOpt() "", "Shell for & commands")
     shellNames := []
     shellIdx := 1
     for i, sh in App.Shells {
@@ -4066,53 +4117,54 @@ BuildMainGui() {
     }
     if (shellNames.Length = 0)
         shellNames.Push("cmd")   ; defensive: DetectShells guarantees one
-    App.Ui["ShellDDL"] := g.Add("DDL", XC(245) YC(row5 - 2) " w110 Choose" shellIdx FaceBg(), shellNames)
+    App.Ui["ShellDDL"] := g.Add("DDL", XC(210) YC(row5 - 2) " w110 Choose" shellIdx FaceBg(), shellNames)
     App.Ui["ShellDDL"].OnEvent("Change", OnShellDDLChange)
 
     row6 := row5 + rowH
-    g.Add("Text", XC(10) YC(row6) " w230 h24 " TransOpt() "", "Console window")
-    App.Ui["ShellVisBtn"] := g.Add("Button", XC(245) YC(row6 - 2) " w100 h28" BtnBg()
+    g.Add("Text", XC(10) YC(row6) " w195 h24 " TransOpt() "", "Console window")
+    App.Ui["ShellVisBtn"] := g.Add("Button", XC(210) YC(row6 - 2) " w100 h28" BtnBg()
         , App.Settings["ShellHidden"] ? "Hidden" : "Visible")
     App.Ui["ShellVisBtn"].OnEvent("Click", ToggleShellVis)
 
     row7 := row6 + rowH
-    g.Add("Text", XC(10) YC(row7) " w230 h24 " TransOpt() "", "Start as suspended")
-    App.Ui["StartSuspBtn"] := g.Add("Button", XC(245) YC(row7 - 2) " w100 h28" BtnBg()
+    g.Add("Text", XC(10) YC(row7) " w195 h24 " TransOpt() "", "Start as suspended")
+    App.Ui["StartSuspBtn"] := g.Add("Button", XC(210) YC(row7 - 2) " w100 h28" BtnBg()
         , App.Settings["StartSuspended"] ? "Disable" : "Enable")
     App.Ui["StartSuspBtn"].OnEvent("Click", ToggleStartSuspended)
 
     row8 := row7 + rowH
-    g.Add("Text", XC(10) YC(row8) " w230 h24 " TransOpt() "", "Autosave")
-    App.Ui["AutosaveBtn"] := g.Add("Button", XC(245) YC(row8 - 2) " w100 h28" BtnBg()
+    g.Add("Text", XC(10) YC(row8) " w195 h24 " TransOpt() "", "Autosave")
+    App.Ui["AutosaveBtn"] := g.Add("Button", XC(210) YC(row8 - 2) " w100 h28" BtnBg()
         , App.Settings["Autosave"] ? "Disable" : "Enable")
     App.Ui["AutosaveBtn"].OnEvent("Click", ToggleAutosave)
 
     row9 := row8 + rowH
-    g.Add("Text", XC(10) YC(row9) " w230 h24 " TransOpt() "", "Advanced mode")
-    App.Ui["AdvBtn"] := g.Add("Button", XC(245) YC(row9 - 2) " w100 h28" BtnBg()
+    g.Add("Text", XC(10) YC(row9) " w195 h24 " TransOpt() "", "Advanced mode")
+    App.Ui["AdvBtn"] := g.Add("Button", XC(210) YC(row9 - 2) " w100 h28" BtnBg()
         , App.Settings["AdvancedMode"] ? "Disable" : "Enable")
     App.Ui["AdvBtn"].OnEvent("Click", ToggleAdvancedMode)
 
     row10 := row9 + rowH
-    App.Ui["SendModeLbl"] := g.Add("Text", XC(10) YC(row10) " w230 h24 " TransOpt() "", "Default Send mode (advanced)")
-    App.Ui["SendModeDDL"] := g.Add("DDL", XC(245) YC(row10 - 2) " w110 Choose" SmLabelIndex(App.Settings["SendMode"]) FaceBg(), SmLabels())
+    App.Ui["SendModeLbl"] := g.Add("Text", XC(10) YC(row10) " w195 h24 " TransOpt() "", "Default Send mode (advanced)")
+    App.Ui["SendModeDDL"] := g.Add("DDL", XC(210) YC(row10 - 2) " w110 Choose" SmLabelIndex(App.Settings["SendMode"]) FaceBg(), SmLabels())
     App.Ui["SendModeDDL"].OnEvent("Change", OnSendModeChange)
     App.Ui["SendModeLbl"].Visible := App.Settings["AdvancedMode"]
     App.Ui["SendModeDDL"].Visible := App.Settings["AdvancedMode"]
 
     row11 := row10 + rowH
-    g.Add("Text", XC(10) YC(row11) " w230 h24 " TransOpt() "", "UI keybind sound effects")
-    App.Ui["UiSoundsBtn"] := g.Add("Button", XC(245) YC(row11 - 2) " w100 h28" BtnBg()
+    g.Add("Text", XC(10) YC(row11) " w195 h24 " TransOpt() "", "UI keybind sound effects")
+    App.Ui["UiSoundsBtn"] := g.Add("Button", XC(210) YC(row11 - 2) " w100 h28" BtnBg()
         , App.Settings["UiSounds"] ? "Disable" : "Enable")
     App.Ui["UiSoundsBtn"].OnEvent("Click", ToggleUiSounds)
 
-    ; --- right column: UI-function keybinds (section 7d) ---
-    g.Add("Text", XC(360) YC(10) " w330 h34 " TransOpt() "", "UI function keybinds - type a hotkey (e.g. ^!s).`nEmpty = off; a UI keybind overrides conflicting profile binds.")
-    UiKeySettingsRow(g, "UiKeySuspend", 56)
-    UiKeySettingsRow(g, "UiKeyHideShow", 100)
-    UiKeySettingsRow(g, "UiKeyRecord", 144)
-    UiKeySettingsRow(g, "UiKeyProfiles", 188)
-    UiKeySettingsRow(g, "UiKeyExit", 232)
+    ; --- UI-function keybinds (section 7d), same single column ---
+    row12 := row11 + rowH
+    g.Add("Text", XC(10) YC(row12) " w480 h34 " TransOpt() "", "UI function keybinds - type a hotkey (e.g. ^!s).`nEmpty = off; a UI keybind overrides conflicting profile binds.")
+    UiKeySettingsRow(g, "UiKeySuspend", row12 + 44)
+    UiKeySettingsRow(g, "UiKeyHideShow", row12 + 88)
+    UiKeySettingsRow(g, "UiKeyRecord", row12 + 132)
+    UiKeySettingsRow(g, "UiKeyProfiles", row12 + 176)
+    UiKeySettingsRow(g, "UiKeyExit", row12 + 220)
 
     ; -- Tab 7: Usage Guide - split into INNER sub-tabs (user request:
     ;    the single scrolling stack overflowed the window) --
@@ -4275,15 +4327,15 @@ GuiSize(g, minMax, w, h) {
             App.Ui["ExitBtn"].Move(marginX, h - 74)   ; 10px above the status strip
         if App.Ui.Has("Status")
             App.Ui["Status"].Move(marginX, h - 34, w - marginX * 2, 24)
-        ; * right-edge anchoring (user request): the Settings-tab
-        ;   buttons, edits and dropdowns track the tab's right border
-        ;   as the window resizes instead of staying stuck at their
-        ;   design x; the TGM path edit follows. Delta-based (GetPos
-        ;   + dx) so the .ahk window-coordinate space and the .ks
-        ;   tab-relative space both stay consistent.
-        dx := tabW - 726
-        if (dx != 0)
-            AnchorSettingsControls(dx)
+        ; * NO Settings anchoring anymore (v0.2.6, user request): the
+        ;   v0.2.2 right-border delta-anchoring (dx := tabW - 726)
+        ;   moved every Settings control by that delta whenever the
+        ;   real window width differed from the 900px design width -
+        ;   tiling WMs, maximized starts, HiDPI-reported sizes - which
+        ;   pushed the buttons/edits/dropdowns clean off the tab and
+        ;   left only the (unanchored) labels visible. The single-
+        ;   column Settings stack keeps its fixed design x, and the
+        ;   new AutoScroll gui option absorbs any vertical overflow.
         ; CONTENT FIRST, tab control LAST: on GTK the tab control's
         ; shrink gets clamped by its current content, so resizing
         ; the lists before the tab lets both shrink (user report:
@@ -4357,30 +4409,6 @@ GuiSize(g, minMax, w, h) {
         }
     } catch as Err {
         LogError("resize: " Err.Message)
-    }
-}
-
-; * Shift the Settings-tab control columns (and the TGM path edit)
-;   horizontally by dx so their right edges track the tab's right
-;   border on window resize. Labels stay left-anchored. 726 is the
-;   design tab width at Consts.WinW 900 (w - contentX - marginX) -
-;   MUST match GuiSize's tabW math (D-06 mirror rule).
-AnchorSettingsControls(dx) {
-    names := ["RepeatBtn", "RepeatBuf", "RepeatDelay", "StartupBtn", "ShellDDL"
-        , "ShellVisBtn", "StartSuspBtn", "AutosaveBtn", "AdvBtn", "SendModeDDL"
-        , "UiSoundsBtn", "UiKeySuspend", "UiKeySuspendClr", "UiKeyHideShow"
-        , "UiKeyHideShowClr", "UiKeyRecord", "UiKeyRecordClr", "UiKeyProfiles"
-        , "UiKeyProfilesClr", "UiKeyExit", "UiKeyExitClr", "TgmPath"]
-    for , nm in names {
-        try {
-            if !App.Ui.Has(nm)
-                continue
-            cx := 0, cy := 0, cw2 := 0, ch2 := 0
-            App.Ui[nm].GetPos(&cx, &cy, &cw2, &ch2)
-            App.Ui[nm].Move(cx + dx, cy, cw2, ch2)
-        } catch as ErrA {
-            LogError("anchor " nm ": " ErrA.Message)
-        }
     }
 }
 

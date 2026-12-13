@@ -263,10 +263,13 @@ ending character (space, Enter, etc.).
 
 ## The Settings tab
 
-The tab is arranged in **two columns** so the whole page fits even short
-screens: general settings on the left, the UI-function keybinds on the
-right. On window resize the buttons, number fields and dropdowns anchor to
-the tab's right border; the labels stay put.
+The tab is arranged as **one column**: general settings first, then the
+UI-function keybinds. The tab content scrolls, so no control can overflow
+the visible area regardless of window size or window-manager tiling.
+(Right-border anchoring was removed in v0.2.6 - under tiling window
+managers and maximized starts the width delta it applied shifted controls
+to coordinates far outside the tab, which looked like missing buttons,
+toggles and edit fields.)
 
 All settings marked *per profile* are stored inside the profile and switch
 with it:

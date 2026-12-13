@@ -268,6 +268,11 @@ now delta-anchored (`GetPos` + shift) to the tab's right border on every
 resize, in both runtimes; the TGM-import path edit follows too. Labels stay
 left-anchored by design.
 
+> **Superseded in v0.2.6:** the Settings-tab delta anchoring was removed
+> again (see #23 follow-up in the v0.2.6-beta section) - the approach broke
+> under tiling window managers and any window width other than the design
+> width. The Settings tab is a single scrollable column now.
+
 ### 20. Compiled Linux executable froze (root cause traced and fixed)
 
 **Symptom (v0.2.0-beta through v0.2.2-beta, unchanged):** the compiled Linux
@@ -438,3 +443,61 @@ GTK; `SetUIThemeFont` strips the font color, `TransOpt()` no longer emits
 `+BackgroundTrans` (which made GTK Text labels vanish entirely), and
 `ApplyTheme()` is Windows-only. GTK then renders its native light controls
 with native text colors - always readable, no half-applied dark theme.
+
+## Fixed on `master` (v0.2.6-beta follow-up)
+
+User re-tested the v0.2.5 binary from a terminal: the CLI echoed
+`-c: line 1: unexpected EOF while looking for matching '` errors from our
+own probe commands, the polkit terminal fallback still never fired
+(hotkey-blocking case 3), and the Settings tab was still mangled exactly as
+in #23.
+
+| # | Title (fixed) | Fix, in brief |
+|---|---|---|
+| [22](#22-compiled-linux-executable-froze-on-an-invisible-polkit-prompt) (follow-up) | Probes produced shell noise and the terminal case never fired | `RunCapture` writes the probe to a temp script and runs `/bin/sh "<script>"` (no quoting round-trips); `HasControllingTerminal` reads `/proc/self/stat` `tty_nr` directly instead of `test -t 0` in a child |
+| [23](#23-settings-tab-rendered-mangled-on-gtk-labels-invisible-edits-black) (follow-up) | Settings controls disappeared on every non-design window width | `AnchorSettingsControls` removed; Settings tab rebuilt as one scrollable column (`AutoScroll` on the Keysharp side) |
+
+### 22 follow-up: probe shell noise (`-c: unexpected EOF`) and dead terminal case
+
+**Root cause (verified against Keysharp 0.0.0.19 source):** `Run` splits the
+target at the first space - double quotes delimit the executable path, but
+everything after it is passed to .NET's Unix argument tokenizer, which
+honors **double quotes only, never single quotes**. The polkit probes ran
+`/bin/sh -c 'timeout 5 keysharp-input ...'`, which arrived at `sh` as the
+argument list `["-c", "'timeout", "5", ...]` - `sh` parsed the fragment
+`'timeout` (unterminated quote -> the reported EOF error) and took the next
+word as `$0`, producing the odd `5:` / `3:` / `-t:` prefixes in the CLI
+output.
+
+**Fix:** `RunCapture` no longer round-trips the command through the `Run`
+tokenizer. It writes the command into a temp script file (one line, with
+output redirection into a temp capture file) and runs `/bin/sh "<script>"`.
+The probe stderr noise is gone, and captured output no longer depends on
+the shell's interpretation of mis-quoted fragments.
+
+**Terminal case fix:** the old `test -t 0 && echo tty` probe had the same
+quoting defect and, worse, tested the *child's* stdin, not the running
+process's terminal. `HasControllingTerminal` now parses
+`/proc/self/stat`: after the closing parenthesis of the comm field the
+fifth remaining field is `tty_nr` - zero means no controlling terminal.
+No child process, no shell, no stdin dependency.
+
+### 23 follow-up: Settings tab rebuilt as one scrollable column
+
+**Root cause of the recurring mangling:** the v0.2.2 right-border anchoring
+computed `dx := tabW - 726` and shifted all 22 anchored controls by it.
+Whenever the real window width differed from the 900 px design width -
+tiling window managers (Hyprland et al.), maximized starts, HiDPI-reported
+sizes - the delta grew far beyond the tab's width and pushed the buttons,
+edit fields, dropdowns and toggles to coordinates outside the visible tab,
+leaving only the un-anchored labels. That matches every report since v0.2.2,
+including #23's original one.
+
+**Fix:** `AnchorSettingsControls` and the `GuiSize` delta block were removed
+entirely. The Settings tab is now a single column (labels `x10 w195`,
+controls from `x210`; the UI-keybind rows follow the same geometry), and the
+Gui is created with the `AutoScroll` option (Keysharp side), which on the
+GTK backend wraps the form content in an Eto `Scrollable` - the tab content
+scrolls, so element overflow can no longer make controls vanish. Plain
+AutoHotkey v2 has no `AutoScroll`, so the `.ahk` mirror gets the same
+single-column layout without the scroll wrapper.
