@@ -263,13 +263,17 @@ ending character (space, Enter, etc.).
 
 ## The Settings tab
 
-The tab is arranged as **one column**: general settings first, then the
-UI-function keybinds. The tab content scrolls, so no control can overflow
-the visible area regardless of window size or window-manager tiling.
-(Right-border anchoring was removed in v0.2.6 - under tiling window
-managers and maximized starts the width delta it applied shifted controls
-to coordinates far outside the tab, which looked like missing buttons,
-toggles and edit fields.)
+The tab contains **two inner sub-tabs** (the same pattern the Usage Guide
+uses): **General** holds the eleven general settings rows, **UI function
+keybinds** holds the five global UI-function hotkey rows. Each page fits
+the smallest resizable window (800x600), so no control can ever be pushed
+out of reach regardless of window size or window-manager tiling.
+(History: v0.2.2's right-border anchoring shifted controls to coordinates
+far outside the tab under tiling WMs and maximized starts, which looked
+like missing buttons/toggles/edit fields; v0.2.6 replaced it with a single
+scrolling column, but the scroll container wrapped the whole window - the
+entire GUI scrolled and the sidebar buttons broke. v0.2.7 replaced it with
+these inner sub-tabs.)
 
 All settings marked *per profile* are stored inside the profile and switch
 with it:
@@ -285,7 +289,7 @@ with it:
 | Autosave | global | Save automatically on exit/changes |
 | Advanced mode | global | Reveals the per-profile default Send mode, the per-remap/per-action Send modes, and the builder **AHK Send** action |
 | UI keybind sound effects | global | A distinct `SoundBeep` for each UI-function keybind (see below) |
-| Keybind: Suspend / unsuspend … Exit ZxCMC (5 rows) | global | Optional global hotkeys for basic UI functions - type a hotkey (e.g. `^!s`) into the field; it applies live. Empty = off |
+| Keybind: Suspend / unsuspend … Exit ZxCMC (5 rows) | global | Optional global hotkeys for basic UI functions - type a hotkey (e.g. `^!s`) into the field; it applies live. Empty = off. Lives on the tab's second sub-tab |
 
 ### UI function keybinds
 

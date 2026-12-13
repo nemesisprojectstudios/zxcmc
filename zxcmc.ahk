@@ -3741,25 +3741,25 @@ BuildMainGui() {
     App.Ui["PRenameBtn"].OnEvent("Click", ProfileRename)
 
     ; -- Tab 6: Settings --
-    ; * Two-column layout: eleven general rows on the left, the
-    ;   UI-function keybinds on the right. The old single-column
-    ;   stack ran 17 rows x 44px (750px+ inside the 820px tab) - on
-    ;   short screens InitialWinSize clamps the window below the tab
-    ;   height and everything after "advanced mode" was clipped into
-    ;   nothingness (user report). Two columns cap the stack at
-    ;   474px, which fits even the 600px minimum window.
+    ; * ONE column per page (v0.2.6 redesign, v0.2.7 follow-up; mirrors
+    ;   the .ks): the single-column stack is split into TWO INNER
+    ;   SUB-TABS - the same pattern the Usage Guide uses. The stack ran
+    ;   ~770px tall while the tab only offers ~480px at the 800x600
+    ;   minimum window (short screens / tiling WMs) and Keysharp has no
+    ;   per-container scrolling, so the v0.2.6 "AutoScroll" workaround
+    ;   scrolled the WHOLE window and broke the sidebar (user report).
+    ;   Each sub-tab page fits the minimum window. No resize-time x
+    ;   anchoring (the v0.2.2 anchoring was the original "controls
+    ;   disappeared" defect).
     tabs.UseTab(6)
     App.CurTab := "Top"
-    ; * ONE column (v0.2.6 redesign, mirrors the .ks): every setting
-    ;   is a single label + control row in one left-aligned stack - no
-    ;   second column, no resize-time x anchoring (the v0.2.2
-    ;   right-border anchoring shifted every control by tabW - 726
-    ;   whenever the window was not exactly the 900px design width,
-    ;   e.g. under tiling WMs or a maximized start, which moved them
-    ;   clean off the tab). The stack runs ~770px inside the 820px
-    ;   tab. (The .ks additionally enables the "AutoScroll" gui option
-    ;   so shorter windows scroll instead of clipping; plain AHK v2
-    ;   has no equivalent.)
+    set := g.Add("Tab3", XC(4) YC(10) " w" (contentW - 8) " h" (tabH - 36) TextColorOpt()
+        , ["General", "UI function keybinds"])
+    App.Ui["SetTabs"] := set
+    RememberTabBase("Set", set)
+
+    set.UseTab(1)
+    App.CurTab := "Set"
     row1 := 10
     g.Add("Text", XC(10) YC(row1) " w195 h24 " TransOpt() "", "Repeat outputs while held")
     App.Ui["RepeatBtn"] := g.Add("Button", XC(210) YC(row1 - 2) " w100 h28" BtnBg()
@@ -3767,7 +3767,7 @@ BuildMainGui() {
     App.Ui["RepeatBtn"].OnEvent("Click", ToggleRepeat)
 
     row2 := row1 + rowH
-    g.Add("Text", XC(10) YC(row2) " w230 h24 " TransOpt() "", "Repeat buffer (ms)")
+    g.Add("Text", XC(10) YC(row2) " w195 h24 " TransOpt() "", "Repeat buffer (ms)")
     ; * plain Edits instead of UpDowns: Keysharp's standalone
     ;   NumericUpDown rendered as a bare number plus tiny spin arrows
     ;   on GTK (user report). An Edit looks identical on both
@@ -3838,14 +3838,16 @@ BuildMainGui() {
         , App.Settings["UiSounds"] ? "Disable" : "Enable")
     App.Ui["UiSoundsBtn"].OnEvent("Click", ToggleUiSounds)
 
-    ; --- UI-function keybinds (section 7d), same single column ---
-    row12 := row11 + rowH
-    g.Add("Text", XC(10) YC(row12) " w480 h34 " TransOpt() "", "UI function keybinds - type a hotkey (e.g. ^!s).`nEmpty = off; a UI keybind overrides conflicting profile binds.")
-    UiKeySettingsRow(g, "UiKeySuspend", row12 + 44)
-    UiKeySettingsRow(g, "UiKeyHideShow", row12 + 88)
-    UiKeySettingsRow(g, "UiKeyRecord", row12 + 132)
-    UiKeySettingsRow(g, "UiKeyProfiles", row12 + 176)
-    UiKeySettingsRow(g, "UiKeyExit", row12 + 220)
+    ; --- UI-function keybinds (section 7d): second sub-tab page ---
+    set.UseTab(2)
+    App.CurTab := "Set"
+    g.Add("Text", XC(10) YC(10) " w480 h34 " TransOpt() "", "UI function keybinds - type a hotkey (e.g. ^!s).`nEmpty = off; a UI keybind overrides conflicting profile binds.")
+    UiKeySettingsRow(g, "UiKeySuspend", 54)
+    UiKeySettingsRow(g, "UiKeyHideShow", 98)
+    UiKeySettingsRow(g, "UiKeyRecord", 142)
+    UiKeySettingsRow(g, "UiKeyProfiles", 186)
+    UiKeySettingsRow(g, "UiKeyExit", 230)
+    App.CurTab := "Top"
 
     ; -- Tab 7: Usage Guide - split into INNER sub-tabs (user request:
     ;    the single scrolling stack overflowed the window) --
@@ -4039,6 +4041,8 @@ GuiSize(g, minMax, w, h) {
             LogError("resize key list: " ErrK.Message)
         }
         try {
+            if App.Ui.Has("SetTabs")
+                App.Ui["SetTabs"].Move(, , tabW - 8, tabsH - 36)
             if App.Ui.Has("GuideTabs")
                 App.Ui["GuideTabs"].Move(, , tabW - 8, tabsH - 36)
             if App.Ui.Has("GuideTxts") {

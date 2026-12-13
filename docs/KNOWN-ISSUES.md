@@ -501,3 +501,51 @@ GTK backend wraps the form content in an Eto `Scrollable` - the tab content
 scrolls, so element overflow can no longer make controls vanish. Plain
 AutoHotkey v2 has no `AutoScroll`, so the `.ahk` mirror gets the same
 single-column layout without the scroll wrapper.
+
+## Fixed on `master` (v0.2.7-beta follow-up)
+
+User re-tested the v0.2.6 binary: the Settings tab rendered correctly, but
+(almost) every sidebar button had vanished except Exit and Export, mouse
+wheel scrolling moved the ENTIRE window instead of the tab contents, and
+GUI launches froze again because the no-graphical-polkit-agent fallback was
+never hit (terminal launches now show the CLI password prompt correctly).
+
+### 24 (new): polkit agent probe always matched itself
+
+`PolkitAgentRunning()` ran `timeout 3 pgrep -af 'polkit.*agent|agent.*polkit'`.
+`pgrep -f` matches FULL command lines - and the `timeout` wrapper process's
+own command line contains the literal pattern - so the probe always "found
+an agent" (itself) and returned TRUE on every machine, agent or not. The
+v0.2.5 guard therefore never reached its no-agent fallback, and GUI
+launches without a polkit agent proceeded straight into the invisible
+`pkttyagent` prompt: the freeze was back. Terminal launches kept working
+because the visible CLI prompt needs no agent detection - the guard was
+simply never protecting the GUI case.
+
+**Fix:** the `timeout` wrapper is dropped (pgrep is a single /proc scan
+that cannot hang), and any result line still mentioning `pgrep` or
+`timeout` is filtered out as defense in depth. With no agent, no stored
+grant and no terminal, the guard skips registration and logs instructions
+again.
+
+### 25 (new): `AutoScroll` scrolled the whole window and broke the sidebar
+
+Keysharp's `AutoScroll` gui option wraps the ENTIRE form content in one
+Eto `Scrollable` (there is no per-tab or per-container scrolling in
+0.0.0.19). Two visible consequences: mouse-wheel scrolling moved the whole
+GUI (sidebar, tab strip and all), and the sidebar's flow-stacked buttons
+(`xs y+m` Section anchors) lost their layout inside the scroll container -
+only the two absolutely-positioned buttons (Exit, pinned by coordinates)
+survived.
+
+**Fix:** `AutoScroll` removed. The Settings tab now uses TWO INNER
+SUB-TABS - "General" and "UI function keybinds" - the same pattern the
+Usage Guide already uses. The single-column stack ran ~770 px while the
+tab offers only ~480 px at the 800x600 minimum window (short screens,
+tiling WMs); each sub-tab page now fits that minimum (General ~474 px,
+keybinds ~274 px), so nothing needs to scroll at all. `GuiSize` resizes
+the inner tab control together with the outer one.
+
+Also hardened: `HasControllingTerminal` now reads the tty_nr field after
+the LAST `)` of `/proc/self/stat`'s comm field (the first `)` would break
+on a comm containing a parenthesis).

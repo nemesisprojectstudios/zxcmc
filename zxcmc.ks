@@ -1772,10 +1772,26 @@ PermInputGrantExists() {
 ; in this session (then the authorization dialog can actually appear).
 ; Must NOT match the system polkitd daemon (always present) - only
 ; per-session agents whose name contains both parts. Best effort.
+; * v0.2.7 (user report: the no-agent fallback was never hit and GUI
+;   launches froze again on the invisible prompt): the probe ran
+;   "timeout 3 pgrep -af 'polkit.*agent|agent.*polkit'" - pgrep -f
+;   matches FULL command lines, and the "timeout" wrapper's own
+;   command line contains the literal pattern, so the probe ALWAYS
+;   found an "agent" (itself) and the guard never skipped
+;   registration. pgrep is a single /proc scan that cannot hang, so
+;   the timeout wrapper is dropped; lines that still mention pgrep
+;   or timeout are filtered out as defense in depth.
 PolkitAgentRunning() {
 #if LINUX
-    out := RunCapture("timeout 3 pgrep -af 'polkit.*agent|agent.*polkit'")
-    return (out != "")
+    out := RunCapture("pgrep -af 'polkit.*agent|agent.*polkit'")
+    for , ln in StrSplit(out, "`n", "`r") {
+        if (ln = "")
+            continue
+        if InStr(ln, "pgrep") || InStr(ln, "timeout")
+            continue
+        return true
+    }
+    return false
 #else
     return false
 #endif
@@ -1790,13 +1806,15 @@ PolkitAgentRunning() {
 ;   (not this process's terminal), so terminal launches were never
 ;   detected and case 3 always failed (user report). Reading /proc
 ;   needs no shell, no child and no stdin. The comm field may contain
-;   spaces/parentheses, so parsing starts after the LAST ')' - the
-;   fields then are state, ppid, pgrp, session, tty_nr.
+;   spaces/parentheses, so parsing starts after the LAST ')' (v0.2.7:
+;   InStr occurrence -1 - the FIRST ')' would break on a comm like
+;   "foo)bar") - the fields then are state, ppid, pgrp, session,
+;   tty_nr.
 HasControllingTerminal() {
 #if LINUX
     try {
         s := FileRead("/proc/self/stat", "UTF-8")
-        p := InStr(s, ")")
+        p := InStr(s, ")", , , -1)   ; LAST ')' closes the comm field
         if !p
             return false
         f := StrSplit(SubStr(s, p + 2), " ")
@@ -3935,7 +3953,14 @@ BuildMainGui() {
     ;   Settings stack scrolls instead of being clipped. Must be set
     ;   at construction - the runtime wraps the content layout in a
     ;   Scrollable container here, before any control is added.
-    g := Gui("Resize MinSize800x600 AutoScroll +OwnDialogs", App.Title)
+    ; * NO "AutoScroll" (v0.2.7, user report): the option wraps the
+    ;   WHOLE form content in one scroll container - mouse-wheel
+    ;   scrolling moved the entire GUI (sidebar, tabs and all), and
+    ;   the sidebar's flow-stacked buttons ("xs y+m" Section anchors)
+    ;   broke inside that container (only Exit/Export survived).
+    ;   Settings overflow is solved with inner sub-tabs instead (see
+    ;   Tab 6), exactly like the Usage Guide.
+    g := Gui("Resize MinSize800x600 +OwnDialogs", App.Title)
     App.MainGui := g
     g.MarginX := marginX
     g.MarginY := marginY
@@ -4066,19 +4091,26 @@ BuildMainGui() {
     App.Ui["PRenameBtn"].OnEvent("Click", ProfileRename)
 
     ; -- Tab 6: Settings --
-    ; * ONE column (v0.2.6 redesign, user request): every setting is a
-    ;   single label + control row in one left-aligned stack - no
-    ;   second column, no resize-time x anchoring (the v0.2.2
-    ;   right-border anchoring shifted every control by tabW - 726
-    ;   whenever the window was not exactly the 900px design width,
-    ;   e.g. under tiling WMs or a maximized start, which moved them
-    ;   clean off the tab - the "buttons/toggles/edit fields
-    ;   disappeared" report). The stack runs ~770px inside the 820px
-    ;   tab; on shorter windows the new "AutoScroll" gui option makes
-    ;   the window content scroll instead of clipping, so no element
-    ;   can ever overflow out of reach.
+    ; * ONE column per page (v0.2.6 redesign, v0.2.7 follow-up): the
+    ;   single-column stack was kept, but split into TWO INNER
+    ;   SUB-TABS - the same pattern the Usage Guide uses. Reason: the
+    ;   stack ran ~770px tall while the tab only offers ~480px at the
+    ;   800x600 minimum window (short screens / tiling WMs), and
+    ;   Keysharp 0.0.0.19 exposes no per-container scrolling - the
+    ;   v0.2.6 "AutoScroll" workaround scrolled the WHOLE window and
+    ;   broke the sidebar (user report). Each sub-tab page now fits
+    ;   the minimum window: General rows end at ~474px, keybind rows
+    ;   at ~274px. No resize-time x anchoring (the v0.2.2 anchoring
+    ;   was the original "controls disappeared" defect).
     tabs.UseTab(6)
     App.CurTab := "Top"
+    set := g.Add("Tab3", XC(4) YC(10) " w" (contentW - 8) " h" (tabH - 36) TextColorOpt()
+        , ["General", "UI function keybinds"])
+    App.Ui["SetTabs"] := set
+    RememberTabBase("Set", set)
+
+    set.UseTab(1)
+    App.CurTab := "Set"
     row1 := 10
     g.Add("Text", XC(10) YC(row1) " w195 h24 " TransOpt() "", "Repeat outputs while held")
     App.Ui["RepeatBtn"] := g.Add("Button", XC(210) YC(row1 - 2) " w100 h28" BtnBg()
@@ -4157,14 +4189,16 @@ BuildMainGui() {
         , App.Settings["UiSounds"] ? "Disable" : "Enable")
     App.Ui["UiSoundsBtn"].OnEvent("Click", ToggleUiSounds)
 
-    ; --- UI-function keybinds (section 7d), same single column ---
-    row12 := row11 + rowH
-    g.Add("Text", XC(10) YC(row12) " w480 h34 " TransOpt() "", "UI function keybinds - type a hotkey (e.g. ^!s).`nEmpty = off; a UI keybind overrides conflicting profile binds.")
-    UiKeySettingsRow(g, "UiKeySuspend", row12 + 44)
-    UiKeySettingsRow(g, "UiKeyHideShow", row12 + 88)
-    UiKeySettingsRow(g, "UiKeyRecord", row12 + 132)
-    UiKeySettingsRow(g, "UiKeyProfiles", row12 + 176)
-    UiKeySettingsRow(g, "UiKeyExit", row12 + 220)
+    ; --- UI-function keybinds (section 7d): second sub-tab page ---
+    set.UseTab(2)
+    App.CurTab := "Set"
+    g.Add("Text", XC(10) YC(10) " w480 h34 " TransOpt() "", "UI function keybinds - type a hotkey (e.g. ^!s).`nEmpty = off; a UI keybind overrides conflicting profile binds.")
+    UiKeySettingsRow(g, "UiKeySuspend", 54)
+    UiKeySettingsRow(g, "UiKeyHideShow", 98)
+    UiKeySettingsRow(g, "UiKeyRecord", 142)
+    UiKeySettingsRow(g, "UiKeyProfiles", 186)
+    UiKeySettingsRow(g, "UiKeyExit", 230)
+    App.CurTab := "Top"
 
     ; -- Tab 7: Usage Guide - split into INNER sub-tabs (user request:
     ;    the single scrolling stack overflowed the window) --
@@ -4365,6 +4399,8 @@ GuiSize(g, minMax, w, h) {
             LogError("resize key list: " ErrK.Message)
         }
         try {
+            if App.Ui.Has("SetTabs")
+                App.Ui["SetTabs"].Move(, , tabW - 8, tabsH - 36)
             if App.Ui.Has("GuideTabs")
                 App.Ui["GuideTabs"].Move(, , tabW - 8, tabsH - 36)
             if App.Ui.Has("GuideTxts") {
