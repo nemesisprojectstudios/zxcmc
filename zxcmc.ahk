@@ -1582,7 +1582,19 @@ HkVariantName(key, icp) {
 ;   (Windows only), where hotkeys register through the OS and no probe
 ;   is needed, so it always reports available. The Keysharp twin keeps
 ;   the real Linux socket probe in compile-time #if LINUX blocks.
+; Cached front for the probe (mirrors the .ks): on Windows there is
+; no authorization concept - hotkeys register through the OS - so the
+; cached answer is always "not blocked" unless the kill-switch is set.
 LinuxHotkeysBlocked() {
+    static cached := unset
+    if !IsSet(cached) {
+        blocked := LinuxHotkeysBlockedProbe()
+        cached := blocked ? true : false
+    }
+    return cached
+}
+
+LinuxHotkeysBlockedProbe() {
     ; * manual kill-switch (v0.2.4 diagnostics): ZXCMC_NO_HOOKS=1
     ;   skips ALL global hotkey/hotstring registration - bisects
     ;   whether a failure lives in the hook path (process survives
@@ -1666,6 +1678,12 @@ RegHotkey(type, keyText, scope, action, enabled, icp := "", sendMode := "") {
 ; ? the typed trigger is NOT auto-erased (callback hotstrings never
 ;   backspace) - see the round-113 report, auto-erase is the follow-up
 RegisterHotstringBinding(id, key, scope) {
+    ; * v0.2.10 fence (mirrors the .ks): no-op on Windows - the gate
+    ;   only engages under the Linux authorization probe.
+    if LinuxHotkeysBlocked() {
+        SetStatus("Global hotkeys are disabled - input not authorized (see error log)")
+        return
+    }
     text := SubStr(key, 4)
     fn := HsDispatch.Bind(id)
     App.Hotstrings[id] := fn
@@ -1695,6 +1713,11 @@ HsDispatch(id, *) {
 
 ; Create the variant + dispatcher exactly once per Key+Scope.
 EnsureVariant(key, scope) {
+    ; * v0.2.10 fence (mirrors the .ks): no-op on Windows.
+    if LinuxHotkeysBlocked() {
+        SetStatus("Global hotkeys are disabled - input not authorized (see error log)")
+        return
+    }
     vkey := key "|" scope
     if App.ActiveHotkeys.Has(vkey)
         return
@@ -2277,7 +2300,10 @@ UiKeyDispatch(*) {
 UiKeyRun(setting) {
     switch setting {
         case "UiKeySuspend":
-            UiSound(700, 110)
+            ; ! suspend and unsuspend beep differently ON PURPOSE (same
+            ;   keybind, two sounds - low = suspending, high = unsuspending),
+            ;   mirroring the hide/show convention (v0.2.10 user request).
+            UiSound(App.Suspended ? 1000 : 400, 150)
             ToggleSuspendBtn()
         case "UiKeyHideShow":
             ; ! hide and show beep differently ON PURPOSE (same keybind,
@@ -2430,8 +2456,12 @@ UiKeyDisableConflicts(key) {
 ; profile hotswaps. Rebuilt on every show so the button list always
 ; matches the current profile set.
 ShowProfilePopup() {
-    try if IsObject(App.ProfilePop)
-        App.ProfilePop.Destroy()
+    ; * toggle (v0.2.10 user request): pressing the hotkey while the
+    ;   popup is already open CLOSES it instead of rebuilding it.
+    if IsObject(App.ProfilePop) {
+        ProfilePopHide()
+        return
+    }
     names := []
     for name, profile in App.Profiles
         names.Push(name)
@@ -5216,8 +5246,13 @@ TestRemap(ctrl, *) {
             Run(ComSpecPath() " /c " action, , "Hide")
         else {
             out := BuildKeyOutput(ResolveKeyAction(NormalizeAction(action)))
-            if (out != "")
+            if (out != "") {
+                if LinuxHotkeysBlocked() {
+                    SetStatus("Playback skipped - input not authorized (see error log)")
+                    return
+                }
                 Send(out)
+            }
         }
     } catch as Err {
         LogError("test failed: " Err.Message)
@@ -5409,6 +5444,11 @@ MacroDeleteSelected(*) {
 ; Run once: sends the sequence to the ACTIVE window (like the
 ; binding editor's Test button).
 MacroRunSelected(*) {
+    ; * v0.2.10 fence (mirrors the .ks): no-op on Windows.
+    if LinuxHotkeysBlocked() {
+        SetStatus("Playback skipped - input not authorized (see error log)")
+        return
+    }
     name := MacroSelectedName()
     if (name = "") {
         SetStatus("Select a macro first")
@@ -5545,6 +5585,12 @@ ParseMacroHeader(seq) {
 ; Execute a structured macro sequence: loop-stack interpreter with a
 ; runaway-loop safety valve. Header tokens are skipped.
 RunMacroSequence(seq) {
+    ; * v0.2.10 fence (mirrors the .ks): no-op on Windows.
+    if LinuxHotkeysBlocked() {
+        LogError("macro playback skipped: input not authorized")
+        SetStatus("Playback skipped - input not authorized (see error log)")
+        return
+    }
     toks := StrSplit(seq, "|")
     pos := 1
     stack := []

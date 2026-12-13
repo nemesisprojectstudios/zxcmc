@@ -1733,7 +1733,27 @@ HkVariantName(key, icp) {
 ;   Windows registers through the OS and needs no gate; macOS uses
 ;   native event taps. Compile-time scoped so the plain AutoHotkey v2
 ;   mirror (Windows-only) never sees the #if blocks.
+; * v0.2.10: cached front. The status query runs at most ONCE per
+;   process and the decision is LOGGED once, so error.log always shows
+;   whether global hotkeys were enabled or skipped for this run (and
+;   why - the probe's reason lines land above it). Every caller -
+;   startup registration, user-action registration, macro playback -
+;   goes through here, so a mid-run authorization change requires a
+;   restart (deliberate: the interactive authorization must never be
+;   re-tried from a running GUI).
 LinuxHotkeysBlocked() {
+    static cached := unset
+    if !IsSet(cached) {
+        blocked := LinuxHotkeysBlockedProbe()
+        cached := blocked ? true : false
+#if LINUX
+        LogError("input authorization decision: global hotkey registration " (cached ? "SKIPPED (reason above)" : "ENABLED (input authorized)") " - cached for this run")
+#endif
+    }
+    return cached
+}
+
+LinuxHotkeysBlockedProbe() {
     ; * manual kill-switch (v0.2.4 diagnostics): ZXCMC_NO_HOOKS=1
     ;   skips ALL global hotkey/hotstring registration on every
     ;   platform - bisects whether the failure lives in the hook path
@@ -1998,6 +2018,12 @@ RegHotkey(type, keyText, scope, action, enabled, icp := "", sendMode := "") {
 ; ? the typed trigger is NOT auto-erased (callback hotstrings never
 ;   backspace) - see the round-113 report, auto-erase is the follow-up
 RegisterHotstringBinding(id, key, scope) {
+    ; * v0.2.10 fence: same reason as EnsureVariant - a Hotstring()
+    ;   call while input is unauthorized escalates on the GUI thread.
+    if LinuxHotkeysBlocked() {
+        SetStatus("Global hotkeys are disabled - input not authorized (see error log)")
+        return
+    }
     text := SubStr(key, 4)
     fn := HsDispatch.Bind(id)
     App.Hotstrings[id] := fn
@@ -2026,7 +2052,16 @@ HsDispatch(id, *) {
 }
 
 ; Create the variant + dispatcher exactly once per Key+Scope.
+; * v0.2.10 fence: user actions (add binding, toggle, undo, import,
+;   apply) reach this WITHOUT the startup gate - a Hotkey() call here
+;   would escalate to the invisible polkit prompt exactly like the
+;   startup freeze did (first input operation, prompt allowed; see
+;   docs/KNOWN-ISSUES.md #28/#29). Cached check, so free at runtime.
 EnsureVariant(key, scope) {
+    if LinuxHotkeysBlocked() {
+        SetStatus("Global hotkeys are disabled - input not authorized (see error log)")
+        return
+    }
     vkey := key "|" scope
     if App.ActiveHotkeys.Has(vkey)
         return
@@ -2633,7 +2668,11 @@ UiKeyDispatch(*) {
 UiKeyRun(setting) {
     switch setting {
         case "UiKeySuspend":
-            UiSound(700, 110)
+            ; ! suspend and unsuspend beep differently ON PURPOSE (same
+            ;   keybind, two sounds - low = suspending, high = unsuspending),
+            ;   mirroring the hide/show convention (v0.2.10 user request:
+            ;   one pitch for both halves made the state unrecognizable).
+            UiSound(App.Suspended ? 1000 : 400, 150)
             ToggleSuspendBtn()
         case "UiKeyHideShow":
             ; ! hide and show beep differently ON PURPOSE (same keybind,
@@ -2786,8 +2825,14 @@ UiKeyDisableConflicts(key) {
 ; profile hotswaps. Rebuilt on every show so the button list always
 ; matches the current profile set.
 ShowProfilePopup() {
-    try if IsObject(App.ProfilePop)
-        App.ProfilePop.Destroy()
+    ; * toggle (v0.2.10 user request): pressing the hotkey while the
+    ;   popup is already open CLOSES it instead of rebuilding it -
+    ;   ProfilePopHide resets App.ProfilePop, so a closed popup never
+    ;   blocks the next open.
+    if IsObject(App.ProfilePop) {
+        ProfilePopHide()
+        return
+    }
     names := []
     for name, profile in App.Profiles
         names.Push(name)
@@ -5643,8 +5688,13 @@ TestRemap(ctrl, *) {
             RunViaShell(GetShellById(App.Settings["ShellCmd"]), action, "Hide")
         else {
             out := BuildKeyOutput(ResolveKeyAction(NormalizeAction(action)))
-            if (out != "")
+            if (out != "") {
+                if LinuxHotkeysBlocked() {
+                    SetStatus("Playback skipped - input not authorized (see error log)")
+                    return
+                }
                 Send(out)
+            }
         }
     } catch as Err {
         LogError("test failed: " Err.Message)
@@ -5836,6 +5886,12 @@ MacroDeleteSelected(*) {
 ; Run once: sends the sequence to the ACTIVE window (like the
 ; binding editor's Test button).
 MacroRunSelected(*) {
+    ; * v0.2.10 fence: see RunMacroSequence - the plain Send-string path
+    ;   here escalates identically when input is unauthorized.
+    if LinuxHotkeysBlocked() {
+        SetStatus("Playback skipped - input not authorized (see error log)")
+        return
+    }
     name := MacroSelectedName()
     if (name = "") {
         SetStatus("Select a macro first")
@@ -5972,6 +6028,18 @@ ParseMacroHeader(seq) {
 ; Execute a structured macro sequence: loop-stack interpreter with a
 ; runaway-loop safety valve. Header tokens are skipped.
 RunMacroSequence(seq) {
+    ; * v0.2.10 fence: the builder Test run, the macro Run button and
+    ;   pixel-triggered macros reach Send() WITHOUT any hotkey
+    ;   registration - Send escalates to the same invisible polkit
+    ;   prompt (EnsureOperations prompts on the first input operation),
+    ;   so playback must not run while input is unauthorized. Cached
+    ;   check; hotkey-fired playback is unaffected (hotkeys only exist
+    ;   when the gate allowed registration).
+    if LinuxHotkeysBlocked() {
+        LogError("macro playback skipped: input not authorized (Send would block on an invisible polkit prompt)")
+        SetStatus("Playback skipped - input not authorized (see error log)")
+        return
+    }
     toks := StrSplit(seq, "|")
     pos := 1
     stack := []

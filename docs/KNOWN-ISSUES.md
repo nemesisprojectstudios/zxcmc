@@ -680,3 +680,45 @@ Rig-verified: interpreter run and freshly compiled executable both
 render the UI, log the skip with the precise status
 (`InputMonitoring=Unsupported` in the component-less rig), exit cleanly
 on SIGTERM with `exit: reason=Close code=0`.
+
+## Fixed on `master` (v0.2.10-beta follow-up)
+
+| Issue | Symptom | Fix |
+|---|---|---|
+| [29](#29-new-user-action-registration-and-playback-paths-were-unfenced) | Freezes persisted although the startup gate skipped registration | every remaining escalation path is fenced (user-action `Hotkey()`/`Hotstring()`/`Send()`, pixel-triggered macros, editor Test, macro Run), the gate result is cached (one status query per run) and the decision is always logged |
+
+### 29 (new): user-action registration and playback paths were unfenced
+
+The v0.2.9 gate fenced STARTUP registration only. Several paths reach
+`Hotkey()` / `Hotstring()` / `Send()` from USER ACTIONS without ever
+passing it - and each escalates to the same invisible polkit prompt
+(the first input operation is what escalates, not the startup):
+
+- adding / toggling / undoing a binding, imports and config applies
+  call `RegHotkey` -> `EnsureVariant` / `RegisterHotstringBinding`
+  (user-action `Hotkey()`/`Hotstring()` while unauthorized);
+- the builder **Test run**, the macro **Run** button, the editor
+  **Test** button and **pixel-triggered macros** call `Send()`
+  directly - `EnsureOperations` prompts on the first input operation
+  exactly like the startup hook setup did;
+- the v0.2.9 gate ALSO re-ran its status query on EVERY call (two
+  queries per startup against a slow or wedged keysharp-input daemon).
+
+**Fix:**
+
+- `LinuxHotkeysBlocked()` is now a cached front: the authorization
+  query runs at most ONCE per process, and the decision is logged
+  every run (`input authorization decision: global hotkey registration
+  SKIPPED/ENABLED ...`), so `error.log` always states whether - and
+  why - global hotkeys are on or off for a given run. If a freeze
+  ever recurs, this line plus the reason above it identifies the
+  state immediately.
+- `EnsureVariant`, `RegisterHotstringBinding`, `RunMacroSequence`,
+  `MacroRunSelected` and the editor Test send are fenced with the
+  cached gate: while input is unauthorized they log and show a status
+  message instead of escalating. When the gate ALLOWS registration,
+  the fences are free (cached flag).
+
+Note: pixel watchers themselves are desktop-authority operations
+(`prompt: false` - they cannot escalate) and keep working; only their
+macro playback that sends keys is fenced.
