@@ -1755,14 +1755,54 @@ LinuxHotkeysBlocked() {
 }
 
 ; True when the keysharp-input grant store already holds an input
-; grant (user report v0.2.4). A one-time terminal authorization
-; persists here, so later GUI launches must not prompt - and must not
-; be blocked by the probe above. Best effort: lists the store and
-; looks for the input scopes; any failure counts as "no evidence".
+; grant FOR THIS EXECUTABLE (user report v0.2.4). A one-time terminal
+; authorization persists here, so later GUI launches must not prompt
+; - and must not be blocked by the probe above. Best effort: lists
+; the store and looks for the input scopes; any failure counts as
+; "no evidence".
+; * v0.2.8 (user report: the no-agent fallback was STILL not hit and
+;   GUI launches froze again): `permissions list` returns the grant
+;   records of EVERY executable of this uid - and input-control
+;   grants are shared with keysharp-desktop (which is installed
+;   alongside). The old check matched the scope NAMES anywhere in
+;   the output, so keysharp-desktop's grant made the guard proceed
+;   for our un-authorized binary - straight into the invisible
+;   polkit prompt. The store's entry format is `executable=PATH`
+;   followed by `scopes=...` per entry, so now each entry is parsed
+;   and only a grant whose executable matches OUR binary (basename
+;   comparison against A_ScriptFullPath) and that includes the
+;   input-monitoring scope (what hotkey hooks need) counts.
 PermInputGrantExists() {
 #if LINUX
     out := RunCapture("timeout 5 keysharp-input permissions list")
-    return (out != "" && (InStr(out, "input-monitoring") || InStr(out, "input-control")))
+    if (out = "")
+        return false
+    ourExe := ""
+    try {
+        SplitPath(A_ScriptFullPath, &ourExe)
+    } catch {
+        ourExe := ""
+    }
+    if (ourExe = "")
+        ourExe := "keysharp"   ; uncompiled: the interpreter binary
+    ourExe := StrLower(ourExe)
+    exe := ""
+    for , ln in StrSplit(out, "`n", "`r") {
+        ln := Trim(ln)
+        if (SubStr(ln, 1, 11) = "executable=") {
+            exe := StrLower(Trim(SubStr(ln, 12)))
+            exeLast := ""
+            SplitPath(exe, &exeLast)
+            exe := exeLast
+            continue
+        }
+        if (SubStr(ln, 1, 7) = "scopes=" && exe != "") {
+            if (exe = ourExe && InStr(ln, "input-monitoring"))
+                return true
+            exe := ""
+        }
+    }
+    return false
 #else
     return false
 #endif
@@ -2505,7 +2545,16 @@ UiKeyCaption(setting) {
 UiKeySettingsRow(g, setting, row) {
     g.Add("Text", XC(10) YC(row) " w195 h24 " TransOpt() "", UiKeyShort(setting))
     App.Ui[setting] := g.Add("Edit", XC(210) YC(row + 2) " w110 h22 " EditColors(), App.Settings[setting])
-    App.Ui[setting].OnEvent("Change", OnUiKeyChanged)
+    ; * v0.2.8 (user report: End/Tab/Home could not be typed, and a
+    ;   test "D" bind was never freed): the field committed on EVERY
+    ;   keystroke. Typing a multi-character key name was impossible -
+    ;   "E" applied as the hotkey E, then "EN" was invalid and the
+    ;   handler RESET the field text, eating the N. Commit on
+    ;   LoseFocus instead: type freely (End, Tab, Home, ^!s, ...),
+    ;   the value is normalized and applied when the field loses
+    ;   focus (including when Clear is clicked). Keysharp 0.0.0.19
+    ;   supports the LoseFocus event on Edit controls.
+    App.Ui[setting].OnEvent("LoseFocus", OnUiKeyCommit)
     App.Ui[setting "Clr"] := g.Add("Button", XC(326) YC(row) " w66 h28" BtnBg(), "Clear")
     App.Ui[setting "Clr"].OnEvent("Click", OnUiKeyClear)
 }
@@ -2513,17 +2562,36 @@ UiKeySettingsRow(g, setting, row) {
 ; Register every configured UI-function hotkey (global scope).
 ; Called from RegisterAppHotkeys() so the binds survive every
 ; re-registration pass (startup, profile switch, undo, load).
+; * v0.2.8 (user report): Hotkey() creates or updates a hotkey but
+;   NEVER removes one - a cleared or changed UI keybind kept its old
+;   hook alive (a test "D" bind kept intercepting D after Clear).
+;   The names registered by the previous pass are tracked in a
+;   static Map; every name that is no longer configured is disabled
+;   with Hotkey(name, , "Off") - a disabled hook hotkey passes the
+;   key through. Must run even when the current set is empty.
 RegisterUiKeybinds() {
+    static registered := ""
+    desired := Map()
     for , def in UiKeyFuncs() {
         key := Trim(App.Settings[def[1]])
         if (key = "")
             continue
-        try Hotkey(HkName(key), UiKeyDispatch)
-        catch as Err {
-            LogError("UI keybind '" key "': " Err.Message)
-            SetStatus("UI keybind '" key "' is not a valid hotkey")
+        desired[HkName(key)] := true
+    }
+    if IsObject(registered) {
+        for name, _ in registered {
+            if !desired.Has(name)
+                try Hotkey(name, , "Off")
         }
     }
+    for name, _ in desired {
+        try Hotkey(name, UiKeyDispatch)
+        catch as Err {
+            LogError("UI keybind '" name "': " Err.Message)
+            SetStatus("UI keybind '" name "' is not a valid hotkey")
+        }
+    }
+    registered := desired
 }
 
 ; One shared dispatcher: match A_ThisHotkey against the configured
@@ -2585,11 +2653,16 @@ ToggleUiSounds(*) {
     SetStatus(App.Settings["UiSounds"] ? "UI keybind sounds: on" : "UI keybind sounds: off")
 }
 
-; Settings keybind Edit changed: normalize, conflict-check, apply.
-OnUiKeyChanged(ctrl, *) {
+; Settings keybind Edit committed (lost focus): normalize,
+; conflict-check, apply. Only acts when the text differs from the
+; stored setting, so merely tabbing through the fields is a no-op.
+OnUiKeyCommit(ctrl, *) {
     for , def in UiKeyFuncs() {
         if (App.Ui.Has(def[1]) && App.Ui[def[1]] = ctrl) {
-            ApplyUiKey(def[1])
+            raw := ""
+            try raw := Trim(ctrl.Text)
+            if (raw != Trim(App.Settings[def[1]]))
+                ApplyUiKey(def[1])
             return
         }
     }
@@ -2644,6 +2717,7 @@ ApplyUiKey(setting) {
     App.Settings[setting] := key
     SaveSettings()
     RegisterAppHotkeys()
+    try App.Ui[setting].Text := key   ; show the canonical normalized form
     SetStatus("UI keybind " key " applied" (conflicts.Count > 0 ? " - conflicting bindings disabled" : ""))
 }
 

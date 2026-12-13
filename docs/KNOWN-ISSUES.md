@@ -549,3 +549,54 @@ the inner tab control together with the outer one.
 Also hardened: `HasControllingTerminal` now reads the tty_nr field after
 the LAST `)` of `/proc/self/stat`'s comm field (the first `)` would break
 on a comm containing a parenthesis).
+
+## Fixed on `master` (v0.2.8-beta follow-up)
+
+User re-tested the v0.2.7 binary: Settings and sidebar are fixed, but GUI
+launches still froze (the no-agent fallback was still not hit), and the
+UI-function keybind fields rejected multi-character key names (End, Tab,
+Home) while a test "D" bind was never freed after clearing.
+
+### 26 (new): grant probe matched OTHER executables' grants
+
+`PermInputGrantExists()` matched the scope names (`input-monitoring` /
+`input-control`) anywhere in `keysharp-input permissions list` output.
+But the shared permission store returns the grant records of EVERY
+executable of the uid - and `input-control` grants are shared with
+`keysharp-desktop` (installed alongside ZxCMC). So keysharp-desktop's
+grant made the guard proceed for our un-authorized binary, straight into
+the invisible polkit prompt: the fallback was still unreachable even
+after the v0.2.7 pgrep fix. (Verified against the keysharp-input source:
+entries print `uid=`, `hash=`, `executable=`, `scopes=`,
+`granted_at_utc=` - only granted entries, per uid, across executables.)
+
+**Fix:** the store output is parsed per entry, and only a record whose
+`executable=` basename matches OUR binary (`A_ScriptFullPath`) and whose
+scopes include `input-monitoring` (what hotkey hooks require) counts as
+an existing grant. Rig-verified against five output shapes: another
+executable's grant -> false, our grant with either scope set -> true,
+similarly named executables -> false, empty store -> false.
+
+### 27 (new): UI keybind fields committed on every keystroke and never freed
+
+Two defects in the Settings "UI function keybinds" rows:
+
+1. **Capture:** the Edit committed on the `Change` event, i.e. on every
+   keystroke. Typing a multi-character key name was impossible: "E"
+   applied as the hotkey `E`, then "EN" failed validation and the
+   handler RESET the field text to the stored setting - eating the "N".
+   End/Tab/Home (and any name longer than one character) could never be
+   entered. Fix: the field commits on **LoseFocus** (Keysharp 0.0.0.19
+   supports the event on Edit); typing is free-form, and only a commit
+   normalizes, conflict-checks and applies. A commit is skipped when
+   the text matches the stored setting, so tabbing through fields is a
+   no-op. The field now also shows the canonical normalized form after
+   applying.
+
+2. **Freeing:** `Hotkey()` creates or updates a hotkey but never removes
+   one - a cleared or changed UI keybind kept its old hook alive (the
+   test "D" bind kept intercepting D after Clear). Fix:
+   `RegisterUiKeybinds` tracks the names registered by the previous
+   pass and disables every name that is no longer configured with
+   `Hotkey(name, , "Off")` - a disabled hook hotkey passes the key
+   through. Applies to clear, change, profile switch, undo and load.

@@ -2216,7 +2216,11 @@ UiKeyCaption(setting) {
 UiKeySettingsRow(g, setting, row) {
     g.Add("Text", XC(10) YC(row) " w195 h24 " TransOpt() "", UiKeyShort(setting))
     App.Ui[setting] := g.Add("Edit", XC(210) YC(row + 2) " w110 h22 " EditColors(), App.Settings[setting])
-    App.Ui[setting].OnEvent("Change", OnUiKeyChanged)
+    ; * v0.2.8 (mirrors the .ks): the field used to commit on EVERY
+    ;   keystroke - typing a multi-character key name was impossible
+    ;   ("E" applied, then "EN" was invalid and the handler reset the
+    ;   field, eating the N). Commit on LoseFocus instead.
+    App.Ui[setting].OnEvent("LoseFocus", OnUiKeyCommit)
     App.Ui[setting "Clr"] := g.Add("Button", XC(326) YC(row) " w66 h28" BtnBg(), "Clear")
     App.Ui[setting "Clr"].OnEvent("Click", OnUiKeyClear)
 }
@@ -2224,17 +2228,35 @@ UiKeySettingsRow(g, setting, row) {
 ; Register every configured UI-function hotkey (global scope).
 ; Called from RegisterAppHotkeys() so the binds survive every
 ; re-registration pass (startup, profile switch, undo, load).
+; * v0.2.8 (mirrors the .ks): Hotkey() never removes a hotkey, so a
+;   cleared or changed UI keybind kept its old hook alive (a test
+;   "D" bind kept intercepting D after Clear). Names registered by
+;   the previous pass are tracked in a static Map; every name that
+;   is no longer configured is disabled with Hotkey(name, , "Off")
+;   - a disabled hook hotkey passes the key through.
 RegisterUiKeybinds() {
+    static registered := ""
+    desired := Map()
     for , def in UiKeyFuncs() {
         key := Trim(App.Settings[def[1]])
         if (key = "")
             continue
-        try Hotkey(HkName(key), UiKeyDispatch)
-        catch as Err {
-            LogError("UI keybind '" key "': " Err.Message)
-            SetStatus("UI keybind '" key "' is not a valid hotkey")
+        desired[HkName(key)] := true
+    }
+    if IsObject(registered) {
+        for name, _ in registered {
+            if !desired.Has(name)
+                try Hotkey(name, , "Off")
         }
     }
+    for name, _ in desired {
+        try Hotkey(name, UiKeyDispatch)
+        catch as Err {
+            LogError("UI keybind '" name "': " Err.Message)
+            SetStatus("UI keybind '" name "' is not a valid hotkey")
+        }
+    }
+    registered := desired
 }
 
 ; One shared dispatcher: match A_ThisHotkey against the configured
@@ -2296,11 +2318,16 @@ ToggleUiSounds(*) {
     SetStatus(App.Settings["UiSounds"] ? "UI keybind sounds: on" : "UI keybind sounds: off")
 }
 
-; Settings keybind Edit changed: normalize, conflict-check, apply.
-OnUiKeyChanged(ctrl, *) {
+; Settings keybind Edit committed (lost focus): normalize,
+; conflict-check, apply. Only acts when the text differs from the
+; stored setting, so merely tabbing through the fields is a no-op.
+OnUiKeyCommit(ctrl, *) {
     for , def in UiKeyFuncs() {
         if (App.Ui.Has(def[1]) && App.Ui[def[1]] = ctrl) {
-            ApplyUiKey(def[1])
+            raw := ""
+            try raw := Trim(ctrl.Text)
+            if (raw != Trim(App.Settings[def[1]]))
+                ApplyUiKey(def[1])
             return
         }
     }
@@ -2355,6 +2382,7 @@ ApplyUiKey(setting) {
     App.Settings[setting] := key
     SaveSettings()
     RegisterAppHotkeys()
+    try App.Ui[setting].Text := key   ; show the canonical normalized form
     SetStatus("UI keybind " key " applied" (conflicts.Count > 0 ? " - conflicting bindings disabled" : ""))
 }
 
