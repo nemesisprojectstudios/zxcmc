@@ -300,17 +300,20 @@ recording, open the **profile switcher popup** and Exit.
 > **Linux (compiled executable):** the first launch of every freshly
 > compiled binary needs one polkit authorization (grants are keyed to the
 > executable identity). Launch it once from a terminal and enter the
-> password at the CLI prompt, or run a polkit authentication agent in
-> your session so the graphical dialog can appear. With neither, global
+> password at the CLI prompt - ZxCMC requests the authorization itself
+> when it detects a usable terminal, and the grant persists for later
+> GUI launches. Without a terminal and without a stored grant, global
 > hotkey registration is skipped (with an `error.log` note) instead of
-> freezing on an invisible prompt. Verify stored grants with
-> `keysharp-input permissions list`.
+> freezing on a possible invisible prompt. Verify stored grants with
+> `keysharp-input permissions list` (docs/KNOWN-ISSUES.md #28).
 >
 > **Linux:** global hotkeys require the separate `keysharp-input` system
-> component. ZxCMC detects its absence and keeps global hotkeys (UI
-> keybinds included) switched off instead of freezing - install
-> `keysharp-input` and restart the client to use them
-> (see docs/KNOWN-ISSUES.md #20).
+> component. ZxCMC queries the runtime's input authorization status
+> before registering; if the component is missing or not authorized,
+> global hotkeys (UI keybinds included) stay switched off instead of
+> freezing - install `keysharp-input` (and authorize once from a
+> terminal) and restart the client to use them
+> (see docs/KNOWN-ISSUES.md #20 and #28).
 
 - The hotkey is validated when you type it; invalid names are not applied.
 - **Conflict rule:** if the hotkey is already used by a profile binding (same

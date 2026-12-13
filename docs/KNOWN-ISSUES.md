@@ -600,3 +600,83 @@ Two defects in the Settings "UI function keybinds" rows:
    pass and disables every name that is no longer configured with
    `Hotkey(name, , "Off")` - a disabled hook hotkey passes the key
    through. Applies to clear, change, profile switch, undo and load.
+
+## Fixed on `master` (v0.2.9-beta follow-up)
+
+| Issue | Symptom | Fix |
+|---|---|---|
+| [28](#28-new-environment-probes-could-not-prove-authorization-the-gate-now-queries-the-runtime-itself) | GUI-launched executables still froze when the polkit agent was registered but broken | `LinuxHotkeysBlocked()` no longer probes the environment; it queries the runtime's own authorization state with the (now reachable) `RequestCapabilities()` API and only registers hotkeys when both input scopes are granted or a real terminal prompt is possible |
+
+### 28 (new): environment probes could not prove authorization - the gate now queries the runtime itself
+
+Every freeze report since v0.2.0 had the same signature: a compiled,
+GUI-launched executable opened the main window and then hung/died with
+an (almost) empty `error.log`. The v0.2.5-v0.2.8 fixes approached the
+problem with environment probes: control-socket existence
+(v0.2.3/v0.2.5), grant-store scraping (v0.2.6/v0.2.8), `pgrep` for
+polkit agents (v0.2.7). Each closed one blind spot and the freeze
+survived - because the blocking decision does not belong to the
+environment. Reading the 0.0.0.19 sources shows the exact mechanism:
+
+- The FIRST input operation (hook setup for `Hotkey()`/`Hotstring()`,
+  but equally `Send()`/`BlockInput`) calls
+  `KeysharpInputManager.EnsureOperations` ->
+  `LinuxPermissions.RequestPermission` with **prompt allowed**.
+- `CanInteract` is true for any normal GUI launch, so the request
+  escalates to interactive polkit authorization **on the calling
+  thread**. If the session has a polkit agent that is registered but
+  never displays its dialog (the reported failure mode), that request
+  blocks for up to 125 seconds (`AuthorizationTimeoutMs`) and then
+  throws - the UI-thread freeze, with `#ErrorStdOut` then erasing the
+  evidence.
+- Only the *desktop* authority (window functions) uses `prompt: false`
+  everywhere - input is the one authority that escalates.
+
+No environment probe can predict that decision reliably: a socket can
+exist without a grant, a grant record can belong to another
+executable, a registered agent may be broken, and `pgrep` matches are
+meaningless. But the runtime exposes the state itself:
+`Ks.RequestCapabilities()`. It is NOT a global built-in in v0.0.0.19
+(bare `RequestCapabilities()` compiles to an unset variable and pops a
+blocking modal - see the v0.2.2 note), but a wildcard module import
+binds every `Ks` method the AHK surface does not already supply:
+
+    #Import Ks { * }
+
+With NO arguments `RequestCapabilities()` returns the status of every
+capability **without prompting** - Check mode only. Provably
+non-blocking: `KeysharpInputManager.TryConnect` connects the lease
+with no scopes (never prompts) and a `prompt=false` request can never
+escalate to interactive authorization (verified in the sources and by
+test run - it returns instantly with no keysharp-input present).
+
+`LinuxHotkeysBlocked()` now gates registration on that answer:
+
+- `InputMonitoring` **and** `InputControl` granted -> register. Both
+  are required: half an authorization is as fatal as none, because the
+  first `Send()` escalates exactly like the startup hook setup did.
+- status **Denied** (component present, no grant) AND this process owns
+  a **foreground controlling terminal** with **pkttyagent available** ->
+  one prompting `RequestCapabilities("InputMonitoring", "InputControl")`:
+  the runtime runs its own pkttyagent flow, the password lands in the
+  CLI (the case confirmed working) and the grant is stored permanently
+  for this executable. The foreground + pkttyagent conditions mirror
+  the runtime's `LinuxTerminalAuthentication.HasControllingTerminal`
+  exactly, because when its own gate refuses to start the agent it
+  STILL falls through to the interactive request - the block that must
+  never be triggered.
+- anything else (GUI launch without a stored grant, component missing
+  or unreachable, query failure) -> global hotkey/hotstring
+  registration is skipped with an `error.log` note and a tray tip; the
+  app and all non-input features keep working.
+
+Trade-off, documented deliberately: a healthy graphical polkit agent
+would also work, but the runtime offers no way to distinguish it from
+a registered-but-broken one - and guessing wrong is exactly the
+freeze. The grant persists per executable identity, so the safe path
+costs one terminal run per compiled binary.
+
+Rig-verified: interpreter run and freshly compiled executable both
+render the UI, log the skip with the precise status
+(`InputMonitoring=Unsupported` in the component-less rig), exit cleanly
+on SIGTERM with `exit: reason=Close code=0`.

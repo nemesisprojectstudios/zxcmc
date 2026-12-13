@@ -39,14 +39,9 @@
 ;   exists; on Linux it prompts for permissions (polkit) and exits the
 ;   app when denied - a GUI-launched executable (no terminal, often no
 ;   polkit agent) froze invisibly before drawing a single window.
-;   Removing it restores "try to register, log failures" semantics.
-;   The script-facing RequestCapabilities() API that would allow a
-;   safe non-interactive query exists in Keysharp.Core.dll but is NOT
-;   wired for script calls in v0.0.0.19 (the call compiles to an
-;   unset variable - and merely referencing such a name pops a
-;   BLOCKING modal warning dialog at startup, which is a freeze all
-;   by itself). When a future Keysharp wires it, a query can be added
-;   back behind try/catch; until then the app simply tries and logs.
+;   Removing it restores "try to register, log failures" semantics -
+;   superseded in v0.2.9 by the deterministic RequestCapabilities gate
+;   (see LinuxHotkeysBlocked).
 #Requires AutoHotkey v2.0
 #SingleInstance Force
 #UseHook
@@ -61,6 +56,17 @@
 ;   runtime warning dialogs (e.g. the hook-unavailable warning) - the
 ;   deferred hotkey registration below handles that.
 #ErrorStdOut
+
+; * v0.2.9: wildcard-import the Ks built-in module. Its members are
+;   NOT global built-ins (bare RequestCapabilities() compiles to an
+;   unset variable in v0.0.0.19 - verified), but a wildcard module
+;   import binds every public static Ks method that the AHK surface
+;   does not already supply. That makes RequestCapabilities() - the
+;   runtime's own authorization API - callable from script: with NO
+;   arguments it returns the status of every capability WITHOUT
+;   prompting (Check mode only, provably non-blocking), which is the
+;   deterministic primitive the Linux hotkey gate needed all along.
+#Import Ks { * }
 
 ; // ProcessSetPriority removed (round 125): on some devices the
 ; // underlying .NET priority call raises a NATIVE CLR exception that
@@ -1678,22 +1684,53 @@ HkVariantName(key, icp) {
 #endif
 }
 
-; ! keysharp-input availability probe (Linux only). On Keysharp
+; ! keysharp-input authorization gate (Linux only). On Keysharp
 ;   0.0.0.19+ EVERY global Hotkey()/Hotstring() on Linux routes through
 ;   the separate keysharp-input system component - no non-hook path
-;   exists. When the component is missing (it ships in neither the
-;   official runtime tarball nor the .deb), the first Hotkey() call
-;   deadlocks the hook thread: the UI opens, then freezes permanently
-;   and even SIGTERM is swallowed (only kill -9 works) - the v0.2.0+
-;   compiled-executable freeze. And when the hook merely fails cleanly,
-;   the runtime pops a modal warning dialog at startup. Since NO global
-;   hotkey can work without the component, we probe its control socket
-;   before registering anything and skip global registration entirely
-;   (the UI, profile switcher buttons, macros via the builder and all
-;   non-input features keep working; see docs/KNOWN-ISSUES.md).
-;   The socket is checked at FileExist level only (existence, not
-;   liveness): FileExist returns truthy for Unix sockets ("N").
-;   Windows registers through the OS and needs no probe; macOS uses
+;   exists. The FIRST such call makes the runtime escalate to an
+;   interactive polkit authorization ON THE CALLING THREAD
+;   (KeysharpInputManager.EnsureOperations ->
+;   LinuxPermissions.RequestPermission: the prompt flag defaults to
+;   allowed whenever the process can interact, which a normal GUI
+;   launch always can). If the session has a polkit agent that is
+;   registered but never displays its dialog - the user's reported
+;   failure mode - that request blocks the calling thread for up to
+;   125 seconds (AuthorizationTimeoutMs) and then throws: the "UI
+;   loads, freezes, dies with empty logs" reports since v0.2.0. The
+;   same escalation hides behind the first Send()/BlockInput too
+;   (EnsureOperations always prompts), so HALF an authorization is
+;   as fatal as none.
+; * v0.2.5-v0.2.8 probed the ENVIRONMENT around that behavior (socket
+;   existence, grant-store scraping, pgrep for agents); each probe
+;   fixed one blind spot and the freeze survived, because the decision
+;   belongs to the runtime's grant state, not to the environment. The
+;   complete fix asks the runtime ITSELF: RequestCapabilities() with
+;   NO arguments returns the authorization status of every capability
+;   WITHOUT prompting - Check mode only, provably non-blocking
+;   (KeysharpInputManager.TryConnect connects the lease with no
+;   scopes, which never prompts; a prompt=false request can never
+;   escalate to interactive authorization; verified against the
+;   0.0.0.19 sources and by test run). The gate is then exact:
+;     - InputMonitoring AND InputControl GRANTED -> register.
+;     - DENIED + this process owns a FOREGROUND controlling terminal
+;       with pkttyagent available -> one prompting
+;       RequestCapabilities("InputMonitoring", "InputControl"): the
+;       runtime runs its own pkttyagent flow, the password lands in
+;       the CLI (the case the user confirmed working) and the grant
+;       is stored permanently for this executable. The foreground +
+;       pkttyagent conditions mirror the runtime's
+;       LinuxTerminalAuthentication exactly, because when its own
+;       gate refuses to start pkttyagent it STILL falls through to
+;       the interactive request - the block we must never trigger.
+;     - Anything else (GUI launch, no stored grant, missing
+;       component) -> skip global registration with instructions:
+;       the app runs without global hotkeys instead of freezing.
+;       The grant persists, so this is a one-time terminal run per
+;       executable. A healthy graphical agent would also work, but
+;       the runtime exposes no way to distinguish it from a
+;       registered-but-broken one, and guessing wrong is exactly
+;       the freeze.
+;   Windows registers through the OS and needs no gate; macOS uses
 ;   native event taps. Compile-time scoped so the plain AutoHotkey v2
 ;   mirror (Windows-only) never sees the #if blocks.
 LinuxHotkeysBlocked() {
@@ -1714,39 +1751,63 @@ LinuxHotkeysBlocked() {
     }
 #if LINUX
     static notified := false
-    sock := EnvGet("KEYSHARP_INPUT_SOCKET")
-    if (sock = "" || !FileExist(sock)) {
-        if !FileExist("/run/keysharp-input/keysharp-input.sock") {
+    caps := ""
+    try caps := RequestCapabilities()   ; NO args = status of all capabilities, NEVER prompts
+    catch as e {
+        if !notified {
+            notified := true
+            LogError("keysharp-input status query failed (" e.Message ") - global hotkey/hotstring registration skipped (fail-safe: the interactive authorization must never run on the GUI thread)")
+            try TrayTip("Global hotkeys are disabled: the input authorization status could not be queried - see error.log.", App.Name, "Icon!")
+        }
+        return true
+    }
+    mon := ""
+    ctl := ""
+    try {
+        mon := caps.InputMonitoring
+        ctl := caps.InputControl
+    } catch {
+        mon := ""
+    }
+    if (mon = "Granted") {
+        if (ctl != "Granted") {
+            ; * half-authorized: hook setup would work, but the first
+            ;   Send()/BlockInput escalates exactly like the startup
+            ;   freeze did (EnsureOperations prompts: true) - registering
+            ;   would plant a delayed freeze.
             if !notified {
                 notified := true
-                LogError("keysharp-input not found (no control socket) - global hotkeys/hotstrings disabled; every Linux Hotkey() call needs that system component")
-                try TrayTip("keysharp-input not found - global hotkeys are disabled. Install the keysharp-input system component (see error.log).", App.Name, "Icon!")
+                LogError("keysharp-input authorization incomplete (InputMonitoring=Granted, InputControl=" ctl ") - global hotkey/hotstring registration skipped (input actions would freeze on the first Send). Fix: start ZxCMC once from a TERMINAL to authorize both scopes.")
+                try TrayTip("Global hotkeys need complete authorization: start ZxCMC once from a terminal - see error.log.", App.Name, "Icon!")
             }
             return true
         }
+        return false   ; fully authorized (stored grant) - safe to register
     }
-    ; * polkit authorization guard (user report, v0.2.4): a GUI-launched
-    ;   executable requested input authorization but no polkit dialog
-    ;   appeared, and the request blocked forever - the freeze. Launched
-    ;   from a terminal, pkttyagent asks for the password in the CLI and
-    ;   everything works. Background: keysharp-input keys its permanent
-    ;   grant to the EXECUTABLE IDENTITY, and compiled executables are
-    ;   user-writable - every rebuilt binary needs one renewed
-    ;   authorization. Registering hotkeys with neither a stored grant,
-    ;   nor a graphical polkit agent, nor a controlling terminal would
-    ;   block on that invisible prompt, so probe for all three (grant
-    ;   first: it makes later GUI launches prompt-free) and skip
-    ;   registration with instructions when none applies.
-    if (PermInputGrantExists())
-        return false   ; terminal authorization stored - no prompt needed
-    if (PolkitAgentRunning())
-        return false   ; a GUI agent will show the dialog
-    if (HasControllingTerminal())
-        return false   ; pkttyagent will prompt in the CLI (runtime's own fallback)
+    if (mon = "Denied" && HasControllingTerminal() && TerminalForeground() && PkttyAgentAvailable()) {
+        ; * terminal launch: let the runtime prompt - pkttyagent takes
+        ;   the password in the CLI, the flow the user confirmed
+        ;   working. Both input scopes in ONE transaction so hotkeys
+        ;   AND Send get authorized in a single prompt.
+        caps2 := ""
+        mon2 := ""
+        try {
+            caps2 := RequestCapabilities("InputMonitoring", "InputControl")
+            mon2 := caps2.InputMonitoring
+        } catch as e {
+            LogError("terminal input authorization failed: " e.Message)
+        }
+        if (mon2 = "Granted")
+            return false
+    }
     if !notified {
         notified := true
-        LogError("no polkit agent, no stored input grant, no terminal - global hotkey registration skipped (it would block forever on an invisible authorization prompt). Fix: start ZxCMC once from a TERMINAL and enter the password at the CLI prompt - the grant is stored permanently for this executable; or run a polkit authentication agent in your desktop session. Verify grants with: keysharp-input permissions list")
-        try TrayTip("Global hotkeys need one-time authorization: start ZxCMC once from a terminal (the password prompt lands in the CLI) or run a polkit agent in your session - see error.log.", App.Name, "Icon!")
+        if (mon = "Unsupported")
+            msg := "keysharp-input is missing or unreachable (InputMonitoring=Unsupported) - global hotkeys/hotstrings are disabled. Install/start the keysharp-input system component; every Linux Hotkey()/Hotstring() needs it."
+        else
+            msg := "this executable has no stored input authorization (InputMonitoring=" mon ") - global hotkey/hotstring registration skipped (registering would block the GUI thread on an invisible polkit prompt for up to 125 s). Fix: start ZxCMC once from a TERMINAL and enter the password at the CLI prompt - the grant is stored permanently for this executable. Verify with: keysharp-input permissions list"
+        LogError(msg)
+        try TrayTip("Global hotkeys need one-time authorization: start ZxCMC once from a terminal (the password prompt lands in the CLI) - see error.log.", App.Name, "Icon!")
     }
     return true
 #else
@@ -1754,114 +1815,75 @@ LinuxHotkeysBlocked() {
 #endif
 }
 
-; True when the keysharp-input grant store already holds an input
-; grant FOR THIS EXECUTABLE (user report v0.2.4). A one-time terminal
-; authorization persists here, so later GUI launches must not prompt
-; - and must not be blocked by the probe above. Best effort: lists
-; the store and looks for the input scopes; any failure counts as
-; "no evidence".
-; * v0.2.8 (user report: the no-agent fallback was STILL not hit and
-;   GUI launches froze again): `permissions list` returns the grant
-;   records of EVERY executable of this uid - and input-control
-;   grants are shared with keysharp-desktop (which is installed
-;   alongside). The old check matched the scope NAMES anywhere in
-;   the output, so keysharp-desktop's grant made the guard proceed
-;   for our un-authorized binary - straight into the invisible
-;   polkit prompt. The store's entry format is `executable=PATH`
-;   followed by `scopes=...` per entry, so now each entry is parsed
-;   and only a grant whose executable matches OUR binary (basename
-;   comparison against A_ScriptFullPath) and that includes the
-;   input-monitoring scope (what hotkey hooks need) counts.
-PermInputGrantExists() {
-#if LINUX
-    out := RunCapture("timeout 5 keysharp-input permissions list")
-    if (out = "")
-        return false
-    ourExe := ""
-    try {
-        SplitPath(A_ScriptFullPath, &ourExe)
-    } catch {
-        ourExe := ""
-    }
-    if (ourExe = "")
-        ourExe := "keysharp"   ; uncompiled: the interpreter binary
-    ourExe := StrLower(ourExe)
-    exe := ""
-    for , ln in StrSplit(out, "`n", "`r") {
-        ln := Trim(ln)
-        if (SubStr(ln, 1, 11) = "executable=") {
-            exe := StrLower(Trim(SubStr(ln, 12)))
-            exeLast := ""
-            SplitPath(exe, &exeLast)
-            exe := exeLast
-            continue
-        }
-        if (SubStr(ln, 1, 7) = "scopes=" && exe != "") {
-            if (exe = ourExe && InStr(ln, "input-monitoring"))
-                return true
-            exe := ""
-        }
-    }
-    return false
-#else
-    return false
-#endif
-}
-
-; True when a graphical polkit authentication agent process is running
-; in this session (then the authorization dialog can actually appear).
-; Must NOT match the system polkitd daemon (always present) - only
-; per-session agents whose name contains both parts. Best effort.
-; * v0.2.7 (user report: the no-agent fallback was never hit and GUI
-;   launches froze again on the invisible prompt): the probe ran
-;   "timeout 3 pgrep -af 'polkit.*agent|agent.*polkit'" - pgrep -f
-;   matches FULL command lines, and the "timeout" wrapper's own
-;   command line contains the literal pattern, so the probe ALWAYS
-;   found an "agent" (itself) and the guard never skipped
-;   registration. pgrep is a single /proc scan that cannot hang, so
-;   the timeout wrapper is dropped; lines that still mention pgrep
-;   or timeout are filtered out as defense in depth.
-PolkitAgentRunning() {
-#if LINUX
-    out := RunCapture("pgrep -af 'polkit.*agent|agent.*polkit'")
-    for , ln in StrSplit(out, "`n", "`r") {
-        if (ln = "")
-            continue
-        if InStr(ln, "pgrep") || InStr(ln, "timeout")
-            continue
-        return true
-    }
-    return false
-#else
-    return false
-#endif
-}
-
-; True when this process has a controlling terminal - then Keysharp's
-; pkttyagent fallback can take the password in the CLI (user report
-; v0.2.4: that is why terminal launches work).
-; * v0.2.6: reads /proc/self/stat field 7 (tty_nr; 0 = no controlling
-;   terminal). The old "test -t 0" probe never worked: it ran through
-;   RunCapture's broken quoting AND it asked about the CHILD's stdin
-;   (not this process's terminal), so terminal launches were never
-;   detected and case 3 always failed (user report). Reading /proc
-;   needs no shell, no child and no stdin. The comm field may contain
-;   spaces/parentheses, so parsing starts after the LAST ')' (v0.2.7:
-;   InStr occurrence -1 - the FIRST ')' would break on a comm like
-;   "foo)bar") - the fields then are state, ppid, pgrp, session,
-;   tty_nr.
-HasControllingTerminal() {
+; Parse /proc/self/stat into the fields AFTER the comm field (which
+; may contain spaces and parentheses): f[1]=state, f[2]=ppid, f[3]=pgrp,
+; f[4]=session, f[5]=tty_nr, f[6]=tpgid. Returns "" on any failure.
+; Reading /proc needs no shell, no child and no stdin (v0.2.6:
+; replaced the "test -t 0" probe, which asked about the CHILD's
+; stdin and never worked). Field order verified empirically.
+ProcStatFields() {
 #if LINUX
     try {
         s := FileRead("/proc/self/stat", "UTF-8")
         p := InStr(s, ")", , , -1)   ; LAST ')' closes the comm field
         if !p
-            return false
-        f := StrSplit(SubStr(s, p + 2), " ")
-        return (f.Length >= 5 && f[5] != "0")
+            return ""
+        return StrSplit(SubStr(s, p + 2), " ")
     } catch {
-        return false
+        return ""
     }
+#else
+    return ""
+#endif
+}
+
+; True when this process HAS a controlling terminal (tty_nr != 0) -
+; then Keysharp's pkttyagent fallback can take the password in the
+; CLI (user report v0.2.4: that is why terminal launches work).
+HasControllingTerminal() {
+#if LINUX
+    f := ProcStatFields()
+    return (f != "" && f.Length >= 5 && f[5] != "0")
+#else
+    return false
+#endif
+}
+
+; True when the controlling terminal's FOREGROUND process group is
+; OURS (pgrp == tpgid, /proc/self/stat fields 3 and 6 after comm). The runtime
+; only starts its terminal authentication agent for a foreground
+; process - "a background job must not steal the foreground job's
+; password input" (LinuxTerminalAuthentication.HasControllingTerminal:
+; open(/dev/tty) AND tcgetpgrp(tty) == getpgrp()). Launched in the
+; background (`zxcmc &`) it would skip pkttyagent and STILL fall
+; through to the interactive request that can block on a broken
+; session agent - so the prompting gate requires BOTH conditions,
+; mirroring the runtime exactly.
+TerminalForeground() {
+#if LINUX
+    f := ProcStatFields()
+    return (f != "" && f.Length >= 6 && f[6] != "0" && f[3] = f[6])
+#else
+    return false
+#endif
+}
+
+; True when the runtime's terminal authentication agent binary can be
+; found - LinuxTerminalAuthentication.FindAgent scans /usr/bin plus
+; PATH for pkttyagent, and when it is missing Start() returns null
+; while RequestPermission STILL falls through to the interactive
+; request (which would block on a broken session agent) - so the
+; prompting gate must verify it.
+PkttyAgentAvailable() {
+#if LINUX
+    if FileExist("/usr/bin/pkttyagent")
+        return true
+    path := EnvGet("PATH")
+    for , dir in StrSplit(path, ":") {
+        if (dir != "" && SubStr(dir, 1, 1) = "/" && FileExist(dir "/pkttyagent"))
+            return true
+    }
+    return false
 #else
     return false
 #endif
@@ -2500,12 +2522,11 @@ RegisterAppHotkeys() {
 ;   function has its own pitch, and hide/show beep DIFFERENTLY even
 ;   though they share one keybind (the sound tells you which half
 ;   fired without looking at the screen).
-; - No input-capability probe here: Keysharp v0.0.0.19 does not wire
-;   RequestCapabilities() for scripts (see the header capability
-;   note) - referencing the name compiles to an unset variable and
-;   pops a BLOCKING modal warning dialog at startup. The removed
-;   `#Requires capability` directive stays removed; individual
-;   hotkey/hotstring registration failures keep landing in error.log.
+; - No capability probe here: the UI-keybind variants are registered
+;   through RegisterAppHotkeys, which is gated by
+;   LinuxHotkeysBlocked() - the deterministic RequestCapabilities
+;   gate (see that function and the header import note) keeps every
+;   interactive-authorization escalation off the GUI thread.
 ; =============================================================
 
 ; The five bindable UI functions: [settingsKey, caption]. Single
